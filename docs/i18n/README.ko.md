@@ -13,7 +13,7 @@ OpenCI는 GitHub Actions 작업을 일회용 러너에서 실행합니다. 워�
 
 결과는 평소와 같은 GitHub Actions 체크로 나옵니다. 무료 한정 베타를 [openci.network](https://openci.network)에서 운영하고 있습니다.
 
-프로젝트 리드: [@MovieHolic-Plex](https://github.com/MovieHolic-Plex)
+프로젝트 대표: [@MovieHolic-Plex](https://github.com/MovieHolic-Plex)
 
 ## 호스팅 베타 사용하기
 
