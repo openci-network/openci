@@ -1,0 +1,45 @@
+# OpenCI
+
+> OpenCI is a free, limited beta for GitHub repositories (public and private; private repositories carry a warning that source code may be exposed on third-party machines): change one line in a GitHub Actions workflow to runs-on: openci-2vcpu and the job runs on a one-time OpenCI runner. The live activity strip and the /activity/ page show real OpenCI runs; the shared-compute world map, build demo and credit calculator shown on the homepage are simulated, while beta CI runs, live activity and the credit ledger are real.
+
+## Questions
+
+- How do I start? Sign up with GitHub at /app/ (Korean: /ko/app/), install the OpenCI Runners GitHub App on your organization for only the repositories you select (for a repository of a personal account, an admin of the repository installs the app for personal accounts from /app/), then change runs-on to openci-2vcpu in the workflow and push.
+- What runs? Recommended: install the OpenCI Runners app on an organization and change runs-on to openci-2vcpu; the job runs your workflow as written on a one-time OpenCI runner for both public and private repositories, with your repository’s code and secrets supplied by GitHub (fork pull requests get no secrets, except in pull_request_target workflows) and no OpenCI egress proxy. OpenCI orders runs-on jobs only on Locked machines: they have a higher trust level than Open machines, may belong to a third party, and this cannot fully rule out that the machine’s operator sees your source code or secrets. Connecting a private repository carries the risk of exposing source code to third-party machines; use only repositories and secrets where you accept this risk. Repositories of personal accounts work when an admin of the repository connects them; GitHub requires a separate app with the Administration permission for that, and OpenCI uses it only to register and remove runners. OpenCI does not pick or run jobs itself: a pull request in a repository that still has the older OpenCI app only gets a neutral check that says to change runs-on.
+- What are the limits? Jobs that use runs-on run one at a time per repository (additional jobs in the same repository wait in line), while different repositories can run at once as machines become free, with no fixed limit per account and no daily run limit. Runs without runs-on go 1 at a time per account. Up to 180 minutes per job. Jobs may stay queued until capacity is available; no run is guaranteed. The operator can pause runs or limit the beta to approved repositories at any time.
+- What is real? CI jobs run on real OpenCI runners, paid for by OpenCI during the beta. Earlier runs started with the OpenCI app, with repository, commit, PR number, status, duration and a neutral runner name, are listed live at /activity/ (Korean: /ko/activity/); runs-on jobs show their result in your GitHub Actions tab. Execution time counts only from when a runner actually started the job; "today" is the UTC day. Runs-on jobs run your workflow as written and receive your repository’s secrets from GitHub (fork pull requests get none, except in pull_request_target workflows). The homepage map, build demo and credit calculator are simulated.
+- What data is kept? Verified GitHub email and GitHub account number until account deletion; after deletion, any credit debt stays with that number for 90 days and used limits for 1 day, and both count again after a new sign-up. Sessions and encrypted GitHub tokens for up to 8 hours, and logs for 7 days after completion. Repository and run metadata remain after account deletion. No analytics.
+- What is a compute credit? The homepage credit calculator is a demo that defines one compute credit (CC) as one reference CPU core for one hour. The beta keeps a real credit ledger at 1 credit per billed runner second: OpenCI builds spend credits, and contributing your own machine as an OpenCI runner to earn credits is coming soon. During the beta a negative balance is recorded but does not delay or block runs. Credits cannot be purchased, transferred or redeemed for money.
+- Is there a paid service? No. The beta is free and does not accept payments.
+
+## Pages
+
+- [English: homepage](https://openci.network/)
+- [English: live activity](https://openci.network/activity/)
+- [English: beta app](https://openci.network/app/)
+- [简体中文: homepage](https://openci.network/zh/)
+- [简体中文: live activity](https://openci.network/zh/activity/)
+- [简体中文: beta app](https://openci.network/zh/app/)
+- [日本語: homepage](https://openci.network/ja/)
+- [日本語: live activity](https://openci.network/ja/activity/)
+- [日本語: beta app](https://openci.network/ja/app/)
+- [Español: homepage](https://openci.network/es/)
+- [Español: live activity](https://openci.network/es/activity/)
+- [Español: beta app](https://openci.network/es/app/)
+- [Português (Brasil): homepage](https://openci.network/pt-br/)
+- [Português (Brasil): live activity](https://openci.network/pt-br/activity/)
+- [Português (Brasil): beta app](https://openci.network/pt-br/app/)
+- [Русский: homepage](https://openci.network/ru/)
+- [Русский: live activity](https://openci.network/ru/activity/)
+- [Русский: beta app](https://openci.network/ru/app/)
+- [Deutsch: homepage](https://openci.network/de/)
+- [Deutsch: live activity](https://openci.network/de/activity/)
+- [Deutsch: beta app](https://openci.network/de/app/)
+- [Français: homepage](https://openci.network/fr/)
+- [Français: live activity](https://openci.network/fr/activity/)
+- [Français: beta app](https://openci.network/fr/app/)
+- [한국어: homepage](https://openci.network/ko/)
+- [한국어: live activity](https://openci.network/ko/activity/)
+- [한국어: beta app](https://openci.network/ko/app/)
+- [Credit calculator (demo)](https://openci.network/#credits)
+- [Frequently asked questions](https://openci.network/#faq)

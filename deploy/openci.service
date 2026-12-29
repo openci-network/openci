@@ -1,0 +1,35 @@
+[Unit]
+Description=OpenCI control service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openci
+Group=openci
+WorkingDirectory=/srv/openci
+ExecStart=/usr/local/bin/bun server/main.ts
+EnvironmentFile=/etc/openci/openci.env
+Environment=HOME=/var/lib/openci
+StateDirectory=openci
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=512M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target
