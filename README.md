@@ -1,5 +1,7 @@
 # OpenCI
 
+**English** · [简体中文](docs/i18n/README.zh.md) · [日本語](docs/i18n/README.ja.md) · [Español](docs/i18n/README.es.md) · [Português (Brasil)](docs/i18n/README.pt-br.md) · [Français](docs/i18n/README.fr.md) · [Deutsch](docs/i18n/README.de.md) · [Русский](docs/i18n/README.ru.md) · [한국어](docs/i18n/README.ko.md)
+
 OpenCI runs GitHub Actions jobs on one-time runners. You change one line in a workflow, and the job runs exactly as it is written:
 
 ```diff
@@ -8,6 +10,8 @@ OpenCI runs GitHub Actions jobs on one-time runners. You change one line in a wo
 ```
 
 The result is the normal GitHub Actions check. A free, limited beta runs at [openci.network](https://openci.network).
+
+Project lead: [@MovieHolic-Plex](https://github.com/MovieHolic-Plex)
 
 ## Use the hosted beta
 
@@ -18,6 +22,14 @@ The result is the normal GitHub Actions check. A free, limited beta runs at [ope
 Only x64 Linux jobs are supported. A job can run for up to 180 minutes. It waits in line while no machine is free, and each repository uses one machine at a time.
 
 **Private repositories and secrets.** Jobs run on machines that third parties may operate. The operator of a machine can see the job's source code, secrets and `GITHUB_TOKEN`. A new installation takes jobs from a private repository only after a current admin of it allows this in the console. Keep release and deploy jobs on machines you trust.
+
+## Looking for compute sponsors
+
+The hosted beta is free, and the number of machines sets how many jobs it can run. We are looking for people and companies who can lend compute to open-source CI.
+
+- **What we need:** CPU or GPU machines, or cloud credits.
+- **What you get:** your logo in this README and on [openci.network](https://openci.network).
+- **How to reach us:** [open an issue](https://github.com/openci-network/openci/issues/new?title=Compute%20sponsorship) with what you can offer. Issues are public, so please leave out private contact or billing details.
 
 ## How it works
 
