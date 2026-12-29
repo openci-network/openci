@@ -1,12 +1,12 @@
 import type { Database, Statement } from "bun:sqlite";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { REPO_FULL_NAME, DEFAULT_DISPATCH_LANES, DEFAULT_FREE_SHORTAGE_SEC, DEFAULT_PARALLEL_ACCOUNT_JOBS, DEFAULT_UNMATCHED_RESULTS, DEFAULT_USER_CONCURRENCY, type Config } from "./config";
+import { REPO_FULL_NAME, DEFAULT_DISPATCH_LANES, DEFAULT_FREE_SHORTAGE_SEC, DEFAULT_JIT_ACCOUNT_CONCURRENCY, DEFAULT_PARALLEL_ACCOUNT_JOBS, DEFAULT_UNMATCHED_RESULTS, DEFAULT_USER_CONCURRENCY, type Config } from "./config";
 import { Plans, type PlanEvent } from "./plans";
 import { sanitizeLog } from "./sanitize";
 import { randomToken } from "./sessions";
-import { cutLogNote, closeNote, closeReason, closeReasonText, errorReason, isDiskShortage, isNoTests, memoryLimitGb, NEEDS_MORE_MEMORY, noTestsNote, runCoverage, withScope, scopeNote, skippedSecretsNote, type CloseReason } from "./activity";
+import { cutLogNote, closeNote, closeReason, closeReasonText, deriveRunMeta, errorReason, isDiskShortage, isNoTests, memoryLimitGb, NEEDS_MORE_DISK, NEEDS_MORE_MEMORY, noTestsNote, runCoverage, withScope, scopeNote, skippedSecretsNote, type CloseReason } from "./activity";
 import { account, balanceSql, chargedSql, creditNote, DEBT_LOG, DEFAULT_CREDIT_POLICY, standing } from "./credits";
-import type { CheckNote, CheckStage, Repository, Run, RunStatus } from "./types";
+import type { CheckNote, CheckStage, Repository, Run, RunCoverage, RunStatus } from "./types";
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -40,6 +40,10 @@ const MAX_CHECK_TRIES = 10;
 const checkDelay = (tries: number) => Math.min(600_000, 15_000 * 2 ** tries);
 // 커밋 하나의 체크를 가진 실행. 'plan'은 작업들의 결과를 모을 뿐 발주하지 않는다.
 const commitRun = (alias = "runs") => `(${alias}.source IS NULL OR ${alias}.source = 'plan')`;
+
+// Keep WHERE log IS NOT NULL AND finished_at < ? so SQLite uses runs_log_retention partial index.
+export const PURGE_LOGS_SQL = `UPDATE runs SET log = NULL, no_tests = 0, coverage_json = NULL, error_reason = NULL, disk_shortage = 0
+  WHERE log IS NOT NULL AND finished_at < ?`;
 
 const USE_RUNS_ON = closeReasonText("use-runs-on");
 const CANCEL_ACTIVE = `status = 'cancelled',
@@ -86,10 +90,22 @@ type RunRow = {
   runner_label: string | null;
   source: string | null;
   command: string | null;
+  no_tests?: number;
+  coverage_json?: string | null;
+  error_reason?: string | null;
+  disk_shortage?: number;
+  meta_ready?: number;
   billed_seconds?: number;
   repo_bigger?: number;
   close_reason?: string | null;
 };
+
+// list() 전용 컬럼 목록: 파생 메타가 준비된 행(meta_ready=1)은 64KB log 본문을 SQLite 에서 읽지 않는다.
+const LIST_RUN_COLUMNS = `runs.id, runs.repo_id, runs.repo, runs.sha, runs.ref, runs.pr, runs.user_id, runs.status,
+  runs.attempts, runs.lease_hash, runs.lease_expires_at, runs.deadline_at, runs.created_at, runs.started_at,
+  runs.finished_at, CASE WHEN runs.meta_ready = 1 THEN NULL ELSE runs.log END AS log,
+  runs.check_id, runs.check_stage, runs.check_tries, runs.gh_job_id, runs.runner_label, runs.source, runs.command,
+  runs.no_tests, runs.coverage_json, runs.error_reason, runs.disk_shortage, runs.meta_ready`;
 
 // Customer-billed seconds for a run: charged normally unless it ended in error, where only a signed verdict (sponsor_orders.tests_ran)
 // or a shortage beyond the account's free time (sponsor_orders.disk_billed, also for memory) keeps the seconds billed.
@@ -158,6 +174,20 @@ export function toRepository(row: RepoRow): Repository {
 
 function toRun(row: RunRow, withLog: boolean): Run {
   const closed = closeReason(row.status, row.close_reason);
+  const useMeta = !withLog && row.meta_ready === 1;
+  const noTests = !closed && (useMeta ? row.status === "error" && row.no_tests === 1 : isNoTests(row.status, row.log));
+  let coverage: RunCoverage | null = null;
+  if (useMeta) {
+    if ((row.status === "passed" || row.status === "failed") && row.coverage_json) {
+      try {
+        coverage = JSON.parse(row.coverage_json) as RunCoverage;
+      } catch {
+        coverage = null;
+      }
+    }
+  } else {
+    coverage = runCoverage(row.status, row.log);
+  }
   const run: Run = {
     id: row.id,
     repoId: row.repo_id,
@@ -169,17 +199,20 @@ function toRun(row: RunRow, withLog: boolean): Run {
     finishedAt: row.finished_at,
     pr: row.pr,
     ...(row.ref ? { ref: row.ref } : {}),
-    ...(!closed && isNoTests(row.status, row.log) ? { noTests: true as const } : {}),
+    ...(noTests ? { noTests: true as const } : {}),
   };
-  const coverage = runCoverage(row.status, row.log);
   if (coverage) run.coverage = coverage;
   if (row.runner_label) run.runnerLabel = row.runner_label;
   if (withLog) run.log = row.log ?? "";
-  const reason = closed ? closeReasonText(closed) : row.status === "error" ? errorReason(row.status, row.log) : null;
+  const rawReason = useMeta ? (row.error_reason ?? null) : row.status === "error" ? errorReason(row.status, row.log) : null;
+  const reason = closed ? closeReasonText(closed) : row.status === "error" ? rawReason : null;
   if (reason) run.reason = reason;
   if (closed) run.closed = closed;
   if (row.status === "error" && (row.billed_seconds ?? 0) > 0) run.billedSeconds = row.billed_seconds;
-  if (row.status === "error" && row.repo_bigger === 1 && !closed && isDiskShortage(row.status, row.log) && (row.billed_seconds ?? 0) === 0) run.biggerNext = true;
+  const diskShortage = useMeta
+    ? row.status === "error" && row.disk_shortage === 1
+    : isDiskShortage(row.status, row.log);
+  if (row.status === "error" && row.repo_bigger === 1 && !closed && diskShortage && (row.billed_seconds ?? 0) === 0) run.biggerNext = true;
   return run;
 }
 
@@ -224,6 +257,20 @@ export class Store {
 
   get parallelAccountJobs(): number {
     return this.config.parallelAccountJobs ?? DEFAULT_PARALLEL_ACCOUNT_JOBS;
+  }
+
+  // 무료 계정의 전체 동시 JIT 잡 한도(모든 저장소 합산, 기본 2). 하루 사용량 제한은 없음.
+  get jitAccountConcurrency(): number {
+    return this.config.jitAccountConcurrency ?? DEFAULT_JIT_ACCOUNT_CONCURRENCY;
+  }
+
+  jitAccountConcurrencyFor(userId: number): number {
+    return this.config.userConcurrency?.get(userId) ?? this.jitAccountConcurrency;
+  }
+
+  jitAccountConcurrencySql(userColumn: string): string {
+    const rows = [...(this.config.userConcurrency ?? [])].map(([user, limit]) => `WHEN ${user} THEN ${limit}`).join(" ");
+    return rows ? `(CASE ${userColumn} ${rows} ELSE ${this.jitAccountConcurrency} END)` : String(this.jitAccountConcurrency);
   }
 
   get computeBudgetMs(): number {
@@ -962,10 +1009,10 @@ export class Store {
     return this.db
       .query<RunRow, [number, number]>(
         `SELECT * FROM (
-           SELECT runs.*, ${billedSecondsSql("runs")} AS billed_seconds, ${repoBiggerSql("runs")} AS repo_bigger, ${closeReasonSql} AS close_reason FROM runs WHERE runs.user_id = ?1 AND runs.source IS NOT 'job' ORDER BY runs.created_at DESC, runs.id LIMIT 50
+           SELECT ${LIST_RUN_COLUMNS}, ${billedSecondsSql("runs")} AS billed_seconds, ${repoBiggerSql("runs")} AS repo_bigger, ${closeReasonSql} AS close_reason FROM runs WHERE runs.user_id = ?1 AND runs.source IS NOT 'job' ORDER BY runs.created_at DESC, runs.id LIMIT 50
          ) UNION
          SELECT * FROM (
-           SELECT runs.*, ${billedSecondsSql("runs")} AS billed_seconds, ${repoBiggerSql("runs")} AS repo_bigger, ${closeReasonSql} AS close_reason FROM runs JOIN repos ON repos.id = runs.repo_id
+           SELECT ${LIST_RUN_COLUMNS}, ${billedSecondsSql("runs")} AS billed_seconds, ${repoBiggerSql("runs")} AS repo_bigger, ${closeReasonSql} AS close_reason FROM runs JOIN repos ON repos.id = runs.repo_id
            WHERE repos.enabled_by = ?2 AND runs.source IS NOT 'job' ORDER BY runs.created_at DESC, runs.id LIMIT 50
          ) ORDER BY created_at DESC, id LIMIT 50`,
       )
@@ -1092,11 +1139,13 @@ export class Store {
       const clean = sanitizeLog(log, secrets);
       // An error's reason is read from its last line, so nothing goes below it.
       const kept = status === "error" ? clean : withScope(clean, undefined);
+      const meta = deriveRunMeta(status, kept);
       this.db
         .query(
-          "UPDATE runs SET status = ?, finished_at = ?, log = ?, lease_expires_at = NULL, deadline_at = NULL WHERE id = ?",
+          `UPDATE runs SET status = ?, finished_at = ?, log = ?, lease_expires_at = NULL, deadline_at = NULL,
+             no_tests = ?, coverage_json = ?, error_reason = ?, disk_shortage = ?, meta_ready = 1 WHERE id = ?`,
         )
-        .run(status, this.now(), kept, id);
+        .run(status, this.now(), kept, meta.noTests, meta.coverageJson, meta.errorReason, meta.diskShortage, id);
       return "ok";
     }).immediate();
   }
@@ -1139,7 +1188,7 @@ export class Store {
   purge(): void {
     const now = this.now();
     const cutoff = now - LOG_RETENTION_MS;
-    this.db.query("UPDATE runs SET log = NULL WHERE log IS NOT NULL AND finished_at < ?").run(cutoff);
+    this.db.query(PURGE_LOGS_SQL).run(cutoff);
     this.db.query("DELETE FROM deliveries WHERE received_at < ?").run(cutoff);
     this.db.query("DELETE FROM delivery_runs WHERE created_at < ? AND delivery_id NOT IN (SELECT id FROM delivery_claims)").run(cutoff);
     this.db.query("DELETE FROM attempts WHERE started_at + limit_ms < ?").run(now - 2 * DAY);

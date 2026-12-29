@@ -2,9 +2,9 @@ import type { Database } from "bun:sqlite";
 import { MAX_DISPATCH_LANES } from "./config";
 import { DAY_MS, reservation, WAITS, type SponsorJob, type SpendPolicy, type WaitReason } from "./sponsor";
 import { Store } from "./store";
-import { type CloseReason, isNotStarted, type JobCloseReason, neutralReason, withScope, type RunScope } from "./activity";
+import { type CloseReason, deriveRunMeta, isNotStarted, type JobCloseReason, neutralReason, withScope, type RunScope } from "./activity";
 import { sanitizeLog } from "./sanitize";
-import { balanceSql, NO_LIMIT } from "./credits";
+import { balanceSql, NO_LIMIT, syncDirtyBalances } from "./credits";
 import type { Visibility } from "./dispatch-github";
 import type { RunStatus } from "./types";
 
@@ -58,18 +58,35 @@ function blockedReason(need: string | null, status: string | null, skip: string 
 /** A run that got no turn for this long ends, so the line cannot grow stale. */
 export const MAX_WAIT_MS = DAY_MS;
 
-// 오늘 사용했거나(확정 요금) 예약해 둔(정산 전) 돈. 디스패치 레인과 JIT 레인이 같은 일일 상한을 나눠 쓴다.
+// 오늘 사용했거나(확정 요금) 예약해 둔(정산 전) 돈. Sponsor 디스패치 레인과 무료 JIT 레인이 같은 일일 상한을 나눠 쓴다.
+// 유료 VPS 주문(backend='vps')은 계정별 예산을 따로 쓰므로 Sponsor 일일 상한에서 제외한다.
 export function dailySpend(db: Database, now: number): number {
   const today = Math.floor(now / DAY_MS) * DAY_MS;
   return db.query<{ total: number }, [number]>(`SELECT COALESCE(SUM(COALESCE(charged_uusd,reserved)),0) total
-    FROM sponsor_orders WHERE requested_at IS NOT NULL AND (finished_at IS NULL OR finished_at >= ?)`).get(today)!.total;
+    FROM sponsor_orders WHERE backend = 'sponsor' AND requested_at IS NOT NULL AND (finished_at IS NULL OR finished_at >= ?)`).get(today)!.total;
 }
 
-// 발주했지만 기계가 켜졌다고 아직 확인되지 않은 주문이 있는지. 라벨 job 의 기계는 두 레인을 통틀어 하나씩만 켠다.
-// 예약 트랜잭션 안에서 보므로 겹쳐 도는 틱이나 배포 중 함께 도는 두 서버도 동시에 시작할 수 없다. 설정으로 바꾸지 않는다.
+// 발주했지만 기계가 켜졌다고 아직 확인되지 않은 Sponsor 주문이 있는지(진단·레거시 디스패치용).
+// 자체 VPS 주문(backend='vps')은 직렬 부팅 제한 대상이 아니다.
 export const machineStarting = (db: Database, only: "any" | "label" = "any") => db.query<{ id: string; label: string | null; at: number }, []>(`SELECT r.id,r.runner_label AS label,o.requested_at AS at
-  FROM sponsor_orders o JOIN runs r ON r.id=o.run_id WHERE o.requested_at IS NOT NULL AND o.finished_at IS NULL AND o.started_at IS NULL ${only === "label" ? "AND r.source='jit'" : ""}
+  FROM sponsor_orders o JOIN runs r ON r.id=o.run_id WHERE o.backend = 'sponsor' AND o.requested_at IS NOT NULL AND o.finished_at IS NULL AND o.started_at IS NULL ${only === "label" ? "AND r.source='jit'" : ""}
   ORDER BY o.requested_at LIMIT 1`).get();
+
+// 제한 풀(provider-a 등, 기본값 'restricted')에서 부팅 중인 Sponsor 주문이 하나라도 있는지.
+// 2026-12-24 abuse_lockstep 방지: 제한 풀 전체에 대해 동시 부팅 1대 직렬 락을 유지한다. 유료 VPS(backend='vps')는 제외한다.
+export const restrictedStarting = (db: Database) => db.query<{ id: string; label: string | null; at: number }, []>(`SELECT r.id,r.runner_label AS label,o.requested_at AS at
+  FROM sponsor_orders o JOIN runs r ON r.id=o.run_id
+  WHERE o.backend = 'sponsor' AND o.requested_at IS NOT NULL AND o.finished_at IS NULL AND o.started_at IS NULL
+    AND o.pool = 'restricted'
+  ORDER BY o.requested_at LIMIT 1`).get();
+
+// 해당 저장소가 제한 풀(provider-a 등)에 활성 Sponsor 주문을 이미 갖고 있는지(제한 풀 저장소당 1대 제한).
+export const repoRestrictedOpen = (db: Database, repoId: number) => db.query<{ ok: number }, [number]>(`SELECT 1 AS ok
+  FROM sponsor_orders o JOIN runs r ON r.id=o.run_id
+  WHERE r.repo_id = ? AND r.source = 'jit' AND o.backend = 'sponsor'
+    AND o.requested_at IS NOT NULL AND o.finished_at IS NULL
+    AND o.pool = 'restricted'
+  LIMIT 1`).get(repoId) !== null;
 
 // 작업이 아닌 단일 실행의 계정 한도(라벨 실행에는 계정 한도가 없다): 작업을 뺀 활성 수 < 계정 한도이고 전체 활성 수 < MAX(계정 한도, 작업 한도).
 // 전체 활성 수가 이미 계정 한도 미만이면 작업 조건을 평가하지 않도록 OR 로 먼저 줄인다(작업 실행이 없는 계정은 오늘 조건과 같다).
@@ -90,7 +107,7 @@ const ownedOrderSql = (userColumn: string, order = "o", run = "q") => `(COALESCE
 export const heldMsSql = (userColumn: string) => `(SELECT COALESCE(SUM(MAX(0, COALESCE(o.timeout_sec,300)*1000 - CASE WHEN q.source='jit' THEN COALESCE(o.seconds,0)*1000 ELSE COALESCE(
     (SELECT MIN($now, t.started_at+t.limit_ms)-t.started_at FROM attempts t WHERE t.run_id=o.run_id),0) END)),0)
   FROM sponsor_orders o JOIN runs q ON q.id=o.run_id
-  WHERE o.requested_at IS NOT NULL AND o.finished_at IS NULL AND ${ownedOrderSql(userColumn)})`;
+  WHERE o.backend = 'sponsor' AND o.requested_at IS NOT NULL AND o.finished_at IS NULL AND ${ownedOrderSql(userColumn)})`;
 export const openJobSql = (userColumn: string) => `EXISTS (SELECT 1 FROM sponsor_orders o JOIN runs q ON q.id=o.run_id
   WHERE o.requested_at IS NOT NULL AND o.finished_at IS NULL AND q.source='job' AND ${ownedOrderSql(userColumn)})`;
 
@@ -433,8 +450,9 @@ export class SponsorLedger {
       if (this.closed(t.id)) return 0;
       const kept = sanitizeLog(log, []);
       const stored = status === "passed" || status === "failed" ? withScope(kept, scope) : kept;
-      const updated = this.db.query(`UPDATE runs SET status=?,finished_at=?,log=? WHERE id=? AND status IN ('queued','running')`)
-        .run(status, end, stored, t.id);
+      const meta = deriveRunMeta(status, stored);
+      const updated = this.db.query(`UPDATE runs SET status=?,finished_at=?,log=?,no_tests=?,coverage_json=?,error_reason=?,disk_shortage=?,meta_ready=1 WHERE id=? AND status IN ('queued','running')`)
+        .run(status, end, stored, meta.noTests, meta.coverageJson, meta.errorReason, meta.diskShortage, t.id);
       // bun:sqlite 1.4.0 counts AFTER UPDATE trigger rows in .changes; runs.id is primary key so > 0 means this run updated.
       const won = updated.changes > 0;
       // A run that was cancelled before keeps that end, so it gets no reason either.
@@ -451,6 +469,7 @@ export class SponsorLedger {
       if (won && t.source === "job" && more.tests !== undefined) {
         this.db.query("UPDATE run_jobs SET tests=? WHERE run_id=?").run(more.tests, t.id);
       }
+      if (t.user_id !== null) syncDirtyBalances(this.db, t.user_id);
       return won ? 1 : 0;
     }).immediate();
   }

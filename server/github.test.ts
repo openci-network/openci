@@ -1237,4 +1237,213 @@ describe('pagination, cache TTL and runner group cleanup', () => {
     const listAfter = calls.filter((c) => c.method === 'GET' && c.url.includes('/runner-groups?')).length
     expect(listAfter).toBe(listBefore + 1)
   })
+
+  test('RunnersApp caches installation tokens (singleflight, TTL, 401 retry, webhook invalidation) while PersonalRunnersApp never caches admin tokens', async () => {
+    const runners = { appId: '555', privateKey, webhookSecret: 'runners-hook-secret', slug: 'openci-runners' }
+    const target: RunnerTarget = { installationId: 9, repoId: 42, fullName: 'octo/hello' }
+    let now = 1_000_000
+    let mints = 0
+    let rejectFirstToken = false
+    const request = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      const auth = new Headers(init?.headers).get('authorization') ?? ''
+      if (method === 'POST' && url.endsWith('/access_tokens')) {
+        mints++
+        return json({ token: `ghs_tok_${mints}`, expires_at: new Date(now + 60 * 60_000).toISOString() }, 201)
+      }
+      if (rejectFirstToken && auth === 'Bearer ghs_tok_1') {
+        rejectFirstToken = false
+        return json({ message: 'Bad credentials' }, 401)
+      }
+      if (method === 'GET' && url.includes('/runner-groups?')) {
+        return json({ runner_groups: [{ id: 7, name: 'OpenCI-42', visibility: 'selected', allows_public_repositories: true }] })
+      }
+      if (method === 'PUT' && url.includes('/runner-groups/')) return new Response(null, { status: 204 })
+      if (method === 'POST' && url.endsWith('/generate-jitconfig')) return json({ runner: { id: 31 }, encoded_jit_config: 'ENC' }, 201)
+      if (method === 'DELETE' && url.includes('/actions/runners/')) return new Response(null, { status: 204 })
+      return json({}, 404)
+    }) as typeof fetch
+
+    const app = new RunnersApp(runners, request, () => now)
+    // Concurrent calls share a single access_tokens POST (singleflight) and subsequent calls reuse it.
+    await Promise.all([
+      app.jitConfig(target, 'openci-a', 'openci-2vcpu'),
+      app.jitConfig(target, 'openci-b', 'openci-2vcpu'),
+    ])
+    await app.deleteRunner(target, 31)
+    expect(mints).toBe(1)
+
+    // HTTP 401 on a cached token evicts and retries once with a newly minted token.
+    rejectFirstToken = true
+    await app.deleteRunner(target, 31)
+    expect(mints).toBe(2)
+
+    // Explicit invalidation (e.g. installation deleted/suspend webhook) forces a fresh mint.
+    app.invalidateInstallation(9)
+    await app.deleteRunner(target, 31)
+    expect(mints).toBe(3)
+
+    // Expires after 45m TTL.
+    now += 45 * 60_000 + 1
+    await app.deleteRunner(target, 31)
+    expect(mints).toBe(4)
+
+    // PersonalRunnersApp never caches administration:write tokens and always revokes each one.
+    let personalMints = 0
+    let personalRevokes = 0
+    const personalReq = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (method === 'POST' && url.endsWith('/access_tokens')) {
+        personalMints++
+        return json({ token: `ghs_p_${personalMints}` }, 201)
+      }
+      if (method === 'GET' && url.endsWith('/repositories/42')) return json({ id: 42, full_name: 'alice/app', private: true })
+      if (method === 'POST' && url.endsWith('/generate-jitconfig')) return json({ runner: { id: 31 }, encoded_jit_config: 'ENC' }, 201)
+      if (method === 'DELETE' && url.endsWith('/installation/token')) { personalRevokes++; return new Response(null, { status: 204 }) }
+      return json({}, 404)
+    }) as typeof fetch
+    const personalApp = new PersonalRunnersApp(runners, () => {}, personalReq)
+    await personalApp.jitConfig({ ...target, fullName: 'alice/app', personal: true }, 'openci-p1', 'openci-2vcpu')
+    await personalApp.jitConfig({ ...target, fullName: 'alice/app', personal: true }, 'openci-p2', 'openci-2vcpu')
+    expect([personalMints, personalRevokes]).toEqual([2, 2])
+  })
+
+  test('RunnersApp preserves suspended on 403, evicts in-flight mints on invalidation, and guards 401 eviction against clobbering a fresher token', async () => {
+    const runners = { appId: '555', privateKey, webhookSecret: 'runners-hook-secret', slug: 'openci-runners' }
+    const target42: RunnerTarget = { installationId: 9, repoId: 42, fullName: 'octo/hello' }
+    const target43: RunnerTarget = { installationId: 9, repoId: 43, fullName: 'octo/other' }
+    let now = 1_000_000
+
+    // 1. 403 suspended preserves RepoUnavailableError.suspended === true AND invalidates sibling cached installation tokens
+    let suspMints = 0
+    let suspendRepo43 = false
+    const suspReq = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (method === 'POST' && url.endsWith('/access_tokens')) {
+        suspMints++
+        return json({ token: `ghs_susp_${suspMints}`, expires_at: new Date(now + 60 * 60_000).toISOString() }, 201)
+      }
+      if (method === 'GET' && url.endsWith('/repositories/43')) {
+        if (suspendRepo43) return json({ message: 'This installation has been suspended' }, 403)
+        return json({ id: 43, full_name: 'octo/other', private: false })
+      }
+      if (method === 'GET' && url.endsWith('/repos/octo/other/actions/jobs/500')) {
+        return json({ status: 'queued', conclusion: null })
+      }
+      if (method === 'DELETE' && url.includes('/actions/runners/')) return new Response(null, { status: 204 })
+      return json({}, 404)
+    }) as typeof fetch
+    const suspApp = new RunnersApp(runners, suspReq, () => now)
+    await suspApp.deleteRunner(target42, 10)
+    await suspApp.job(target43, 500)
+    expect(suspMints).toBe(2) // org-wide token for deleteRunner + repo-scoped actions:read token for job()
+    suspendRepo43 = true
+    let caught: unknown
+    try { await suspApp.job(target43, 500) } catch (err) { caught = err }
+    expect(caught).toBeInstanceOf(RepoUnavailableError)
+    expect((caught as RepoUnavailableError).suspended).toBe(true)
+    // Sibling cached token for installation 9 must have been evicted too
+    await suspApp.deleteRunner(target42, 10)
+    expect(suspMints).toBe(3)
+
+    // 2. invalidateInstallation() during an in-flight mint prevents poisoning the cache with the stale token
+    const mintGate = Promise.withResolvers<Response>()
+    let inflightMints = 0
+    const inflightReq = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (method === 'POST' && url.endsWith('/access_tokens')) {
+        inflightMints++
+        if (inflightMints === 1) return mintGate.promise
+        return json({ token: `ghs_fresh_${inflightMints}`, expires_at: new Date(now + 60 * 60_000).toISOString() }, 201)
+      }
+      if (method === 'DELETE' && url.includes('/actions/runners/')) return new Response(null, { status: 204 })
+      return json({}, 404)
+    }) as typeof fetch
+    const inflightApp = new RunnersApp(runners, inflightReq, () => now)
+    const pFirst = inflightApp.deleteRunner(target42, 11)
+    await Promise.resolve()
+    inflightApp.invalidateInstallation(9)
+    mintGate.resolve(json({ token: 'ghs_stale_1', expires_at: new Date(now + 60 * 60_000).toISOString() }, 201))
+    await pFirst
+    await inflightApp.deleteRunner(target42, 11)
+    expect(inflightMints).toBe(2)
+
+    // 3. Concurrent 401 on an older cached token T1 must NOT evict fresher token T2 stored by a peer call
+    let raceMints = 0
+    const slow401Gate = Promise.withResolvers<Response>()
+    let deleteAttempt = 0
+    const raceReq = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      const auth = new Headers(init?.headers).get('authorization') ?? ''
+      if (method === 'POST' && url.endsWith('/access_tokens')) {
+        raceMints++
+        return json({ token: `ghs_race_${raceMints}`, expires_at: new Date(now + 60 * 60_000).toISOString() }, 201)
+      }
+      if (method === 'DELETE' && url.includes('/actions/runners/')) {
+        deleteAttempt++
+        if (auth === 'Bearer ghs_race_1' && deleteAttempt === 2) return slow401Gate.promise
+        if (auth === 'Bearer ghs_race_1' && deleteAttempt === 3) return json({ message: 'Bad credentials' }, 401)
+        return new Response(null, { status: 204 })
+      }
+      return json({}, 404)
+    }) as typeof fetch
+    const raceApp = new RunnersApp(runners, raceReq, () => now)
+    // Warm cache with ghs_race_1
+    await raceApp.deleteRunner(target42, 1)
+    expect(raceMints).toBe(1)
+    // Call A holds ghs_race_1 in flight; Call B gets 401, evicts ghs_race_1, mints ghs_race_2, and caches ghs_race_2
+    const callA = raceApp.deleteRunner(target42, 2)
+    await Promise.resolve()
+    await raceApp.deleteRunner(target42, 3)
+    expect(raceMints).toBe(2)
+    // Now Call A receives 401 for ghs_race_1: it retries using already-cached ghs_race_2 without evicting ghs_race_2 or minting a 3rd token!
+    slow401Gate.resolve(json({ message: 'Bad credentials' }, 401))
+    await callA
+    await raceApp.deleteRunner(target42, 4)
+    expect(raceMints).toBe(2)
+
+    // 4. Cached-token 403 suspended on deleteRunner normalizes to RepoUnavailableError(suspended=true) & evicts token;
+    //    422 on first runner-group PUT in jitConfig also converts to RepoUnavailableError.
+    let suspDelMints = 0
+    let suspendDelete = false
+    const delReq = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      if (method === 'POST' && url.endsWith('/access_tokens')) {
+        suspDelMints++
+        return json({ token: `ghs_del_${suspDelMints}`, expires_at: new Date(now + 60 * 60_000).toISOString() }, 201)
+      }
+      if (method === 'DELETE' && url.includes('/actions/runners/')) {
+        if (suspendDelete) return json({ message: 'This installation has been suspended' }, 403)
+        return new Response(null, { status: 204 })
+      }
+      if (method === 'GET' && url.includes('/runner-groups?')) {
+        return json({ runner_groups: [{ id: 100, name: 'OpenCI-42', visibility: 'selected', allows_public_repositories: true }] })
+      }
+      if (method === 'PUT' && url.includes('/runner-groups/100/repositories/42')) {
+        return json({ message: 'Validation Failed' }, 422)
+      }
+      return json({}, 404)
+    }) as typeof fetch
+    const delApp = new RunnersApp(runners, delReq, () => now)
+    await delApp.deleteRunner(target42, 5)
+    expect(suspDelMints).toBe(1)
+    suspendDelete = true
+    let delCaught: unknown
+    try { await delApp.deleteRunner(target42, 5) } catch (err) { delCaught = err }
+    expect(delCaught).toBeInstanceOf(RepoUnavailableError)
+    expect((delCaught as RepoUnavailableError).suspended).toBe(true)
+    // Cached token was evicted on 403 suspended
+    suspendDelete = false
+    await delApp.deleteRunner(target42, 5)
+    expect(suspDelMints).toBe(2)
+
+    // 422 on first PUT /runner-groups/{id}/repositories/{repoId} throws RepoUnavailableError
+    await expect(delApp.jitConfig(target42, 'openci-422', 'openci-2vcpu')).rejects.toBeInstanceOf(RepoUnavailableError)
+  })
 })

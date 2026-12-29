@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { deriveRunMeta } from "./activity";
 import { REPO_FULL_NAME, type Config } from "./config";
 import { DEBT_LOG } from "./credits";
 import type { Store } from "./store";
@@ -93,10 +94,10 @@ export function outcomeOf(conclusion: string | null): "passed" | "failed" | "can
   return conclusion === "cancelled" ? "cancelled" : "error";
 }
 
-export type JitRun = { id: string; status: RunStatus; gh_job_id: number | null; repo_id: number; repo: string; gh_install: number | null; user_id: number | null; runner_label: string | null };
+export type JitRun = { id: string; status: RunStatus; gh_job_id: number | null; repo_id: number; repo: string; gh_install: number | null; user_id: number | null; runner_label: string | null; finished_at: number | null };
 export type JitOrder = { run_id: string; ref_run: string | null; order_id: string | null; gh_runner: number | null; state: string; requested_at: number | null; finished_at: number | null };
 const inFlight = (run: JitRun) => run.status === "queued" || run.status === "running";
-const FIND = "SELECT id, status, gh_job_id, repo_id, repo, gh_install, user_id, runner_label FROM runs WHERE source = 'jit' AND";
+const FIND = "SELECT id, status, gh_job_id, repo_id, repo, gh_install, user_id, runner_label, finished_at FROM runs WHERE source = 'jit' AND";
 const ORDER_FIND = "SELECT run_id, ref_run, order_id, gh_runner, state, requested_at, finished_at FROM sponsor_orders WHERE run_id = ?";
 
 export type PickupRule =
@@ -143,12 +144,12 @@ export class RunnerAttribution {
     }
     if (isPositiveInt(runnerId)) {
       const matched = this.db.query<JitRun, [number, number, string]>(
-        `SELECT r.id, r.status, r.gh_job_id, r.repo_id, r.repo, r.gh_install, r.user_id, r.runner_label FROM runs r JOIN sponsor_orders o ON o.run_id = r.id
+        `SELECT r.id, r.status, r.gh_job_id, r.repo_id, r.repo, r.gh_install, r.user_id, r.runner_label, r.finished_at FROM runs r JOIN sponsor_orders o ON o.run_id = r.id
          WHERE r.source = 'jit' AND r.gh_install = ? AND o.gh_runner = ? AND r.id GLOB ? LIMIT 1`).get(installId, runnerId, `${key}*`);
       if (matched) return matched;
     }
     return this.db.query<JitRun, [number, string]>(
-      `SELECT r.id, r.status, r.gh_job_id, r.repo_id, r.repo, r.gh_install, r.user_id, r.runner_label FROM runs r LEFT JOIN sponsor_orders o ON o.run_id = r.id
+      `SELECT r.id, r.status, r.gh_job_id, r.repo_id, r.repo, r.gh_install, r.user_id, r.runner_label, r.finished_at FROM runs r LEFT JOIN sponsor_orders o ON o.run_id = r.id
        WHERE r.source = 'jit' AND r.gh_install = ? AND r.id GLOB ?
        ORDER BY (o.gh_runner IS NOT NULL AND o.finished_at IS NULL) DESC, r.rowid LIMIT 1`).get(installId, `${key}*`) ?? null;
   }
@@ -224,15 +225,15 @@ export class RunnerAttribution {
   applySwap(runnerRun: JitRun, jobRun: JitRun): void {
     if (runnerRun.id === jobRun.id) return;
     if (runnerRun.gh_install === null || runnerRun.gh_install !== jobRun.gh_install) return;
-    type JobIdentity = { user_id: number | null; gh_job_id: number | null; repo_id: number; repo: string; sha: string; runner_label: string | null; log: string | null; created_at: number };
-    const read = this.db.query<JobIdentity, [string]>("SELECT user_id, gh_job_id, repo_id, repo, sha, runner_label, log, created_at FROM runs WHERE id = ?");
+    type JobIdentity = { user_id: number | null; gh_job_id: number | null; repo_id: number; repo: string; sha: string; runner_label: string | null; log: string | null; created_at: number; is_private: number };
+    const read = this.db.query<JobIdentity, [string]>("SELECT user_id, gh_job_id, repo_id, repo, sha, runner_label, log, created_at, is_private FROM runs WHERE id = ?");
     const mine = read.get(runnerRun.id)!;
     const theirs = read.get(jobRun.id)!;
     for (const run of [runnerRun, jobRun]) this.keepPayer(run.id);
     this.db.query("UPDATE runs SET gh_job_id = NULL WHERE id IN (?, ?)").run(runnerRun.id, jobRun.id);
-    const write = this.db.query("UPDATE runs SET user_id = ?, gh_job_id = ?, repo_id = ?, repo = ?, sha = ?, runner_label = ?, log = ?, created_at = ? WHERE id = ?");
-    write.run(theirs.user_id, theirs.gh_job_id, theirs.repo_id, theirs.repo, theirs.sha, theirs.runner_label, theirs.log, theirs.created_at, runnerRun.id);
-    write.run(mine.user_id, mine.gh_job_id, mine.repo_id, mine.repo, mine.sha, mine.runner_label, mine.log, mine.created_at, jobRun.id);
+    const write = this.db.query("UPDATE runs SET user_id = ?, gh_job_id = ?, repo_id = ?, repo = ?, sha = ?, runner_label = ?, log = ?, created_at = ?, is_private = ? WHERE id = ?");
+    write.run(theirs.user_id, theirs.gh_job_id, theirs.repo_id, theirs.repo, theirs.sha, theirs.runner_label, theirs.log, theirs.created_at, theirs.is_private, runnerRun.id);
+    write.run(mine.user_id, mine.gh_job_id, mine.repo_id, mine.repo, mine.sha, mine.runner_label, mine.log, mine.created_at, mine.is_private, jobRun.id);
   }
 
   // 닫힌 run 의 러너가 형제 run 의 job 을 집었으면, 그 러너의 열린 주문 한 줄을 실제 job 의 run 으로 옮긴다.
@@ -286,11 +287,24 @@ export class JitStore {
     this.rule = new RunnerAttribution(db);
   }
 
+  // 비공개 저장소 신호(서명된 workflow_job의 repository.private=true 또는 GitHub 실시간 조회)를 받으면
+  // 해당 저장소의 기존 공개 활동 기록을 즉시 철회한다(B7-rem). 저장소 단위 플래그는 두지 않아 B1도 함께 유지된다.
+  revokeRepoPublicActivity(repoId: number): void {
+    this.db.transaction(() => {
+      this.db.query("UPDATE runs SET is_private = 1 WHERE repo_id = ?").run(repoId);
+      this.db.query("UPDATE sponsor_orders SET public_until = 0, not_public = 1 WHERE run_id IN (SELECT id FROM runs WHERE repo_id = ?)").run(repoId);
+    }).immediate();
+  }
+
   // personal: 개인 계정용 앱이 보낸 웹훅. 두 앱은 비밀값이 달라 서명으로 구분된다.
   webhook(payload: unknown, delivery: string, personal = false): Json {
     const body = isObject(payload) ? payload : {};
     const job = isObject(body.workflow_job) ? body.workflow_job : null;
     if (typeof body.action !== "string" || !job || !isPositiveInt(job.id)) return { ignored: "payload" };
+    const repository = isObject(body.repository) ? body.repository : {};
+    if (repository.private === true && isPositiveInt(repository.id)) {
+      this.revokeRepoPublicActivity(repository.id);
+    }
     if (body.action === "queued") return this.queued(body, job, delivery, personal);
     if (body.action === "in_progress" || body.action === "completed") {
       const installation = isObject(body.installation) ? body.installation : {};
@@ -298,7 +312,6 @@ export class JitStore {
       const installId = installation.id;
       // 우리 라벨이 없는 job 은 OpenCI 가 받지 않는다. 그 밖의 모르는 job 은 우리가 대기 웹훅을 놓친 것일 수 있다.
       // 비공개 저장소의 job 도 admin 의 동의가 없으면 받지 않는다.
-      const repository = isObject(body.repository) ? body.repository : {};
       const { action } = body;
       return this.db.transaction((): Json => {
         const foreign = jobLabels(job.labels).kind === "other" || repository.private === true && !this.allowsPrivate(repository.id, installId);
@@ -345,7 +358,19 @@ export class JitStore {
   }
 
   // 러너 앱이 설치된 조직과 개인 계정. owned 는 이 사용자가 직접 설치한 곳이다.
-  installs(userId: number): { id: number; org: string; personal: boolean; owned: boolean }[] {
+  // orgLogins 를 주면 해당 사용자가 설치한 행과 그 조직 이름에 해당하는 행만 인덱스 조회한다.
+  installs(userId: number, orgLogins?: readonly string[]): { id: number; org: string; personal: boolean; owned: boolean }[] {
+    if (orgLogins !== undefined) {
+      const lowers = [...new Set(orgLogins.map((login) => login.toLowerCase()))];
+      return this.db.query<{ id: number; org: string; personal: number; owned: number }, [number, string]>(
+        `SELECT i.id, i.org, i.personal,
+                EXISTS (SELECT 1 FROM users u WHERE u.id = ?1 AND u.github_id = i.sender_id) AS owned
+         FROM runner_installs i
+         WHERE i.sender_id = (SELECT github_id FROM users WHERE id = ?1)
+            OR lower(i.org) IN (SELECT value FROM json_each(?2))
+         ORDER BY i.id`,
+      ).all(userId, JSON.stringify(lowers)).map((row) => ({ ...row, personal: row.personal === 1, owned: row.owned === 1 }));
+    }
     return this.db.query<{ id: number; org: string; personal: number; owned: number }, [number]>(
       `SELECT i.id, i.org, i.personal, EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.github_id = i.sender_id) AS owned
        FROM runner_installs i ORDER BY i.id`).all(userId).map((row) => ({ ...row, personal: row.personal === 1, owned: row.owned === 1 }));
@@ -394,7 +419,7 @@ export class JitStore {
       }
       if (!isPrivate) return;
       const waiting = this.db.query<{ id: string }, [number]>("SELECT id FROM runs WHERE source = 'jit' AND status = 'queued' AND repo_id = ?").all(repoId);
-      for (const { id } of waiting) this.close(id, "error", CONSENT_NOTE);
+      for (const { id } of waiting) this.close(id, "error", CONSENT_NOTE, "unstarted");
     }).immediate();
   }
 
@@ -407,6 +432,10 @@ export class JitStore {
     return this.db.query<{ sender_id: number }, [number]>("SELECT sender_id FROM runner_installs WHERE id = ?").get(installId)?.sender_id ?? null;
   }
 
+  private isPaidUser(userId: number): boolean {
+    return this.db.query<{ tier: string }, [number]>("SELECT tier FROM account_plans WHERE user_id = ?").get(userId)?.tier === "paid";
+  }
+
   // 로그인한 사용자가 나중에 생겨도 기다리던 job 이 풀리고 다른 계정의 러너가 이미 도는 job 의 결과도 보이도록, 진행 중인 run 에 사용자를 붙인다.
   adopt(): void {
     const rows = this.db.query<{ id: string; status: string; user: number | null }, []>(
@@ -416,9 +445,13 @@ export class JitStore {
       if (row.user === null) continue;
       this.db.query(`UPDATE runs SET user_id = ?, log = CASE WHEN status = 'running' OR log LIKE '%https://github.com/%' THEN log ELSE ? END
         WHERE id = ? AND status IN ('queued','running')`).run(row.user, JOB_NOTE, row.id);
-      if (row.status === "queued" && this.store.credit(row.user).standing === "refused") {
-        this.db.query(`UPDATE runs SET status = 'error', finished_at = ?, log = ?, user_id = COALESCE(user_id, (${LINKED_USER} runs.gh_install))
-          WHERE id = ? AND status = 'queued'`).run(this.now(), DEBT_LOG, row.id);
+      if (row.status === "queued" && !this.isPaidUser(row.user) && this.store.credit(row.user).standing === "refused") {
+        const meta = deriveRunMeta("error", DEBT_LOG);
+        this.db.query(`UPDATE runs SET status = 'error', finished_at = ?, log = ?,
+            user_id = COALESCE(user_id, (${LINKED_USER} runs.gh_install)),
+            no_tests = ?, coverage_json = ?, error_reason = ?, disk_shortage = ?, meta_ready = 1
+          WHERE id = ? AND status = 'queued'`)
+          .run(this.now(), DEBT_LOG, meta.noTests, meta.coverageJson, meta.errorReason, meta.diskShortage, row.id);
       }
     }
   }
@@ -439,6 +472,7 @@ export class JitStore {
     if (owner.type !== (personal ? "User" : "Organization")) return { ignored: personal ? "organization" : "personal" };
     if (!this.store.isApprovable(name)) return { ignored: "repository" };
     const branch = typeof repository.default_branch === "string" && repository.default_branch ? repository.default_branch : "main";
+    const isPrivate = repository.private === true ? 1 : 0;
     const repoId = repository.id;
     const installId = installation.id;
     const jobId = job.id as number;
@@ -454,16 +488,20 @@ export class JitStore {
       // 삭제가 기록된 설치의 늦은 queued 웹훅은 run 을 만들지 않는다. 설치 행이 없다는 것만으로는 삭제와 설치 생성 웹훅보다 먼저 도착한 경우를 구분할 수 없으므로, 삭제 기록이 있을 때만 무시한다.
       if (this.db.query("SELECT 1 FROM runner_install_deletions WHERE id = ?").get(installId)) return { ignored: "install" };
       // runs 는 저장소 행이 필요하다. 대시보드에서 켜지 않은 저장소는 설치 번호 0 인 꺼진 행으로 둔다. 메인 앱의 설치 번호는 켤 때 채워진다.
-      this.db.query("INSERT INTO repos(id, full_name, installation_id, default_branch, updated_at) VALUES (?, ?, 0, ?, ?) ON CONFLICT(id) DO NOTHING")
+      // 비공개 여부는 순서가 보장되지 않는 저장소 플래그 대신 각 run(runs.is_private)과 실시간 GitHub 조회로 판정한다(B1/B2).
+      this.db.query(`INSERT INTO repos(id, full_name, installation_id, default_branch, updated_at) VALUES (?, ?, 0, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at`)
         .run(repoId, name, branch, now);
       const userId = this.db.query<{ id: number }, [number]>(`${LINKED_USER} ?`).get(installId)?.id ?? null;
       const refused = found.kind === "refused" ? found.note
-        : userId !== null && this.store.credit(userId).standing === "refused" ? DEBT_LOG : null;
+        : userId !== null && !this.isPaidUser(userId) && this.store.credit(userId).standing === "refused" ? DEBT_LOG : null;
       const id = crypto.randomUUID();
+      const status = refused ? "error" : "queued";
       const log = refused ?? (userId === null ? unlinkedNote(personal) : link ? `${JOB_NOTE} Its output is on GitHub: ${link}` : null);
-      this.db.query(`INSERT INTO runs(id, repo_id, repo, sha, pr, user_id, status, created_at, finished_at, log, gh_job_id, runner_label, source, gh_install, gh_personal)
-        VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'jit', ?, ?)`)
-        .run(id, repoId, name, sha, userId, refused ? "error" : "queued", now, refused ? now : null, log, jobId, found.label, installId, personal ? 1 : 0);
+      const meta = deriveRunMeta(status, log);
+      this.db.query(`INSERT INTO runs(id, repo_id, repo, sha, pr, user_id, status, created_at, finished_at, log, gh_job_id, runner_label, source, gh_install, gh_personal, is_private, no_tests, coverage_json, error_reason, disk_shortage, meta_ready)
+        VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'jit', ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, repoId, name, sha, userId, status, now, refused ? now : null, log, jobId, found.label, installId, personal ? 1 : 0, isPrivate, meta.noTests, meta.coverageJson, meta.errorReason, meta.diskShortage, refused ? 1 : 0);
       this.store.linkDelivery(delivery, id, now);
       return { runId: id, created: true, ...(refused ? { refused: true } : {}) };
     }).immediate();
@@ -530,14 +568,16 @@ export class JitStore {
     }).immediate();
   }
 
-  // 기계가 job 을 집기 전에 죽은 run 을 닫고, 같은 GitHub job 을 새 run 으로 대기열의 같은 자리에 넣는다. 닫힌 run 에는 죽은 기계의 주문과 요금이 그대로 남는다.
+  // 기계가 job 을 집기 전에 죽었거나(queued) VPS 유실 뒤 GitHub 이 job 을 queued 로 되돌린 run(running)을 닫고,
+  // 같은 GitHub job 을 새 run 으로 대기열의 같은 자리에 넣는다. 닫힌 run 에는 죽은 기계의 주문과 요금이 그대로 남는다.
   // sponsor 은 같은 ref 에 새 기계를 주지 않으므로 run 번호를 바꿔야 한다. attempts 는 앞서 죽은 기계 수다. MAX_MACHINES 대째면 false.
-  orderAgain(id: string, jobId: number, note = MACHINE_DIED_NOTE): boolean {
+  orderAgain(id: string, jobId: number, note = MACHINE_DIED_NOTE, reason: JitCloseReason | null = null, allowRunning = false): boolean {
     return this.db.transaction(() => {
-      const old = this.db.query<{ attempts: number }, [string, number]>("SELECT attempts FROM runs WHERE id = ? AND gh_job_id = ? AND status = 'queued'").get(id, jobId);
+      const statusFilter = allowRunning ? "status IN ('queued', 'running')" : "status = 'queued'";
+      const old = this.db.query<{ attempts: number }, [string, number]>(`SELECT attempts FROM runs WHERE id = ? AND gh_job_id = ? AND ${statusFilter}`).get(id, jobId);
       if (!old || old.attempts + 1 >= MAX_MACHINES) return false;
       const { log } = this.db.query<{ log: string | null }, [string]>("SELECT log FROM runs WHERE id = ?").get(id)!;
-      this.close(id, "error", note);
+      this.close(id, "error", note, reason);
       this.queueAgain(id, jobId, log, old.attempts + 1);
       return true;
     }).immediate();
@@ -546,8 +586,8 @@ export class JitStore {
   // 닫힌 run 의 GitHub job 을 새 run 으로 옮긴다. gh_job_id 는 하나뿐이어야 하므로 옛 run 에서 뗀 뒤 넣는다.
   private queueAgain(id: string, jobId: number, log: string | null, attempts: number): void {
     this.db.query("UPDATE runs SET gh_job_id = NULL WHERE id = ?").run(id);
-    this.db.query(`INSERT INTO runs(id, repo_id, repo, sha, pr, user_id, status, attempts, created_at, log, gh_job_id, runner_label, source, gh_install, gh_personal)
-      SELECT ?, repo_id, repo, sha, pr, user_id, 'queued', ?, created_at, ?, ?, runner_label, source, gh_install, gh_personal FROM runs WHERE id = ?`)
+    this.db.query(`INSERT INTO runs(id, repo_id, repo, sha, pr, user_id, status, attempts, created_at, log, gh_job_id, runner_label, source, gh_install, gh_personal, is_private)
+      SELECT ?, repo_id, repo, sha, pr, user_id, 'queued', ?, created_at, ?, ?, runner_label, source, gh_install, gh_personal, is_private FROM runs WHERE id = ?`)
       .run(crypto.randomUUID(), attempts, log, jobId, id);
   }
 
@@ -558,7 +598,7 @@ export class JitStore {
     if (!found) return;
     const { owner, runnerRun } = found;
     if (owner.id !== runnerRun.id) return this.queueAgain(owner.id, jobId, JOB_NOTE, 0);
-    this.db.query("UPDATE runs SET status = 'queued', finished_at = NULL, log = ? WHERE id = ?").run(JOB_NOTE, owner.id);
+    this.db.query("UPDATE runs SET status = 'queued', finished_at = NULL, log = ?, no_tests = 0, coverage_json = NULL, error_reason = NULL, disk_shortage = 0, meta_ready = 0 WHERE id = ?").run(JOB_NOTE, owner.id);
     this.keepReason(owner.id, null);
   }
 
@@ -570,10 +610,13 @@ export class JitStore {
 
   // 다음 adopt 전에 끝나는 run 도 그사이 로그인한 주인에게 결과가 보이게 닫으면서 연결한다.
   close(id: string, status: Exclude<RunStatus, "queued" | "running">, log: string, reason: JitCloseReason | null = null): boolean {
+    const meta = deriveRunMeta(status, log);
     return this.db.transaction(() => {
-      const closed = this.db.query(`UPDATE runs SET status = ?, finished_at = ?, log = ?, user_id = COALESCE(user_id, (${LINKED_USER} runs.gh_install))
+      const closed = this.db.query(`UPDATE runs SET status = ?, finished_at = ?, log = ?,
+          user_id = COALESCE(user_id, (${LINKED_USER} runs.gh_install)),
+          no_tests = ?, coverage_json = ?, error_reason = ?, disk_shortage = ?, meta_ready = 1
         WHERE id = ? AND status IN ('queued', 'running')`)
-        .run(status, this.now(), log, id).changes > 0;
+        .run(status, this.now(), log, meta.noTests, meta.coverageJson, meta.errorReason, meta.diskShortage, id).changes > 0;
       if (closed) this.keepReason(id, reason);
       return closed;
     }).immediate();

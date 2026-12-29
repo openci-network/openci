@@ -1,0 +1,14 @@
+[Unit]
+Description=OpenCI Disposable Guest Runner Bootstrap
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/bun /opt/openci/vps/guest/bootstrap.ts
+ExecStopPost=/sbin/poweroff -f
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=openci-bootstrap.target

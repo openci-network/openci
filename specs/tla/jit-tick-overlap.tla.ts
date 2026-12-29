@@ -1,183 +1,258 @@
-// Overlapping JitPump.tick() stages (syncActive / startWaiting) and startingRun ownership (server/jit-pump.ts).
-// Check: npx --yes tla@0.0.24 specs/tla/jit-tick-overlap.tla.ts -noTE
+// Overlapping JitPump.tick() stages (syncActive / parallel startWaiting) and startingRuns set ownership (server/jit-pump.ts).
+// Check: bunx tla@0.0.24 specs/tla/jit-tick-overlap.tla.ts -noTE
 //
-// Models two jobs:
-// - run1: already running with an open order; may be cancelled while tick 1 is blocked starting run2.
-// - run2: queued job being started by tick 1 across reserve -> jitConfig -> startRunnerJob -> observe/release.
-// Meanwhile, tick 2 can run syncActive() concurrently (taking a snapshot of active orders [run1, run2], awaiting
-// sync(run1), then advancing to run2), and the operator stop switch (paused) can turn on at any step.
-//
-// Setting SKIP_STARTING_BEFORE_MUTATION = false reproduces B1 & locate mid-flight races:
-//   - operator pause during jitConfig/start cancels run2 before start releases it, leaving a released run cancelled.
-//   - overlapping sync sees a booting sponsor order via runnerJobs() and races with in-flight start().
-// Setting REFRESH_AT_SYNC_TOP = false reproduces B2A & B2B stale-snapshot races:
-//   - start() releases run2 while syncActive() awaits sync(run1), then operator pause cancels the released run.
-//   - start() completes and records order_id while syncActive() awaits sync(run1), then sync(run2) uses stale
-//     order_id = null and falls back to runnerJobs() instead of runnerJob(order_id).
-// Both flags true model the fixed implementation and pass with 0 violations.
+// Models three jobs:
+// - run1: already running with an open order; may be cancelled while tick 1 starts run2 and run3 in parallel.
+// - run2, run3: two queued jobs added to startingRuns BEFORE reserve() (mirroring startWaiting() batch setup),
+//   then stepping independently through preReserve -> reserve -> jitConfig -> startRunnerJob -> succeeded / refused / 5xx-lost.
+// Meanwhile, tick 2 runs syncActive() concurrently, interleaving syncEnter (refresh + startingRuns guard) and
+// syncFinish (post-locate refresh + startingRuns guard) across concurrent start transitions, and operator pause
+// can turn on at any step.
 
 const SKIP_STARTING_BEFORE_MUTATION = true;
 const REFRESH_AT_SYNC_TOP = true;
 
 type RunStatus = "queued" | "running" | "user_cancelled" | "paused_cancelled";
 type OrderState = "none" | "reserved" | "started" | "finished";
-type StartPhase = "idle" | "jitConfig" | "startRunnerJob";
-type SyncPhase = "idle" | "atRun1" | "atRun2";
+type StartPhase = "idle" | "preReserve" | "jitConfig" | "startRunnerJob";
+type SyncPhase = "idle" | "atRun1" | "atRun2Enter" | "atRun2Await" | "atRun3Enter" | "atRun3Await";
 
 let run1Status: RunStatus = "running";
 let run1Stopped = false;
 
 let run2Status: RunStatus = "queued";
 let run2Order: OrderState = "none";
-let run2SponsorBooting = false;
+let run2StartPhase: StartPhase = "idle";
+let run2InStartingSet = false;
+
+let run3Status: RunStatus = "queued";
+let run3Order: OrderState = "none";
+let run3StartPhase: StartPhase = "idle";
+let run3InStartingSet = false;
 
 let paused = false;
-let busyStart = false;
+let peerGraceExpired = false;
 let busySync = false;
-let startingRun: "none" | "run2" = "none";
-let startPhase: StartPhase = "idle";
 
 let syncPhase: SyncPhase = "idle";
 let snapHadRun2 = false;
 let snapRun2Order: OrderState = "none";
+let snapHadRun3 = false;
+let snapRun3Order: OrderState = "none";
+let syncObsOrder: OrderState = "none";
 
 let syncRacedBooting = false;
 let syncUsedStaleLookup = false;
 
-// External events: operator pause and run1 cancel can happen at any time.
-export const operatorPause = () => {
-  if (paused) return;
-  paused = true;
+export const operatorPause = () => { if (!paused) paused = true; };
+export const expirePeerGrace = () => { if (!peerGraceExpired) peerGraceExpired = true; };
+export const cancelRun1 = () => { if (run1Status === "running") run1Status = "user_cancelled"; };
+export const cancelRun2 = () => { if (run2Status === "queued") run2Status = "user_cancelled"; };
+export const cancelRun3 = () => { if (run3Status === "queued") run3Status = "user_cancelled"; };
+
+// Parallel startWaiting() adds run2 / run3 to startingRuns BEFORE awaiting github.job() and calling reserve().
+export const startEnqueueRun2 = () => {
+  if (run2InStartingSet || paused || run2Status !== "queued" || run2Order !== "none") return;
+  run2InStartingSet = true;
+  run2StartPhase = "preReserve";
 };
 
-export const cancelRun1 = () => {
-  if (run1Status !== "running") return;
-  run1Status = "user_cancelled";
+export const startEnqueueRun3 = () => {
+  if (run3InStartingSet || paused || run3Status !== "queued" || run3Order !== "none") return;
+  run3InStartingSet = true;
+  run3StartPhase = "preReserve";
 };
 
-export const cancelRun2 = () => {
-  if (run2Status !== "queued") return;
-  run2Status = "user_cancelled";
+export const startPreReserveAbortRun2 = () => {
+  if (run2StartPhase !== "preReserve" || (!paused && run2Status === "queued")) return;
+  run2InStartingSet = false;
+  run2StartPhase = "idle";
 };
 
-// Stage "start" (JitPump.startWaiting -> startNext -> start):
-// Step 1: reserve run2 inside BEGIN IMMEDIATE and enter github.jitConfig().
-export const startReserve = () => {
-  if (busyStart || paused || run2Status !== "queued" || run2Order !== "none") return;
-  busyStart = true;
-  startingRun = "run2";
+export const startPreReserveAbortRun3 = () => {
+  if (run3StartPhase !== "preReserve" || (!paused && run3Status === "queued")) return;
+  run3InStartingSet = false;
+  run3StartPhase = "idle";
+};
+
+export const startReserveRun2 = () => {
+  if (run2StartPhase !== "preReserve" || paused || run2Status !== "queued" || run2Order !== "none") return;
   run2Order = "reserved";
-  startPhase = "jitConfig";
+  run2StartPhase = "jitConfig";
 };
 
-// Step 2a: jitConfig finishes while paused or run2 no longer queued -> release() and exit start.
-export const startAbortAfterMint = () => {
-  if (startPhase !== "jitConfig") return;
-  if (!paused && run2Status === "queued") return;
+export const startReserveRun3 = () => {
+  if (run3StartPhase !== "preReserve" || paused || run3Status !== "queued" || run3Order !== "none") return;
+  run3Order = "reserved";
+  run3StartPhase = "jitConfig";
+};
+
+export const startAbortRun2 = () => {
+  if (run2StartPhase !== "jitConfig" || (!paused && run2Status === "queued")) return;
   if (run2Order === "reserved") run2Order = "none";
-  startingRun = "none";
-  startPhase = "idle";
-  busyStart = false;
+  run2InStartingSet = false;
+  run2StartPhase = "idle";
 };
 
-// Step 2b: jitConfig finishes cleanly -> call buyer.startRunnerJob() (sponsor creates booting row immediately).
-export const startCallSponsor = () => {
-  if (startPhase !== "jitConfig" || paused || run2Status !== "queued") return;
-  startPhase = "startRunnerJob";
-  run2SponsorBooting = true;
+export const startAbortRun3 = () => {
+  if (run3StartPhase !== "jitConfig" || (!paused && run3Status === "queued")) return;
+  if (run3Order === "reserved") run3Order = "none";
+  run3InStartingSet = false;
+  run3StartPhase = "idle";
 };
 
-// Step 3a: buyer.startRunnerJob() returns 409/503 refusal -> release() and exit start.
-export const startRefused = () => {
-  if (startPhase !== "startRunnerJob") return;
+export const startCallProviderRun2 = () => {
+  if (run2StartPhase !== "jitConfig" || paused || run2Status !== "queued") return;
+  run2StartPhase = "startRunnerJob";
+};
+
+export const startCallProviderRun3 = () => {
+  if (run3StartPhase !== "jitConfig" || paused || run3Status !== "queued") return;
+  run3StartPhase = "startRunnerJob";
+};
+
+export const startRefusedRun2 = () => {
+  if (run2StartPhase !== "startRunnerJob") return;
   if (run2Order === "reserved") run2Order = "none";
-  run2SponsorBooting = false;
-  startingRun = "none";
-  startPhase = "idle";
-  busyStart = false;
+  run2InStartingSet = false;
+  run2StartPhase = "idle";
 };
 
-// Step 3b: buyer.startRunnerJob() succeeds -> observe() writes order_id and exit start.
-export const startSucceeded = () => {
-  if (startPhase !== "startRunnerJob") return;
+export const startRefusedRun3 = () => {
+  if (run3StartPhase !== "startRunnerJob") return;
+  if (run3Order === "reserved") run3Order = "none";
+  run3InStartingSet = false;
+  run3StartPhase = "idle";
+};
+
+// 5xx / lost HTTP response: start() throws without releasing the reservation, and finally removes it from startingRuns
+// so sync() can later locate or time out the unconfirmed order.
+export const startFailed5xxRun2 = () => {
+  if (run2StartPhase !== "startRunnerJob") return;
+  run2InStartingSet = false;
+  run2StartPhase = "idle";
+};
+
+export const startFailed5xxRun3 = () => {
+  if (run3StartPhase !== "startRunnerJob") return;
+  run3InStartingSet = false;
+  run3StartPhase = "idle";
+};
+
+export const startSucceededRun2 = () => {
+  if (run2StartPhase !== "startRunnerJob") return;
   if (run2Order === "reserved") run2Order = "started";
-  run2SponsorBooting = false;
-  startingRun = "none";
-  startPhase = "idle";
-  busyStart = false;
+  run2InStartingSet = false;
+  run2StartPhase = "idle";
 };
 
-// Stage "sync" (JitPump.syncActive): can overlap with busyStart, never with another sync.
-// Step 1: enter syncActive() and take ledger.active() page snapshot.
+export const startSucceededRun3 = () => {
+  if (run3StartPhase !== "startRunnerJob") return;
+  if (run3Order === "reserved") run3Order = "started";
+  run3InStartingSet = false;
+  run3StartPhase = "idle";
+};
+
 export const syncBegin = () => {
   if (busySync) return;
   busySync = true;
   snapHadRun2 = run2Order === "reserved" || run2Order === "started";
   snapRun2Order = run2Order;
+  snapHadRun3 = run3Order === "reserved" || run3Order === "started";
+  snapRun3Order = run3Order;
+  syncObsOrder = "none";
   syncPhase = "atRun1";
 };
 
-// Step 2: sync(run1) completes (stopping run1 if cancelled or paused) and advances to run2 (or finishes).
 export const syncStepRun1 = () => {
   if (syncPhase !== "atRun1") return;
   if (paused && run1Status === "running") run1Status = "paused_cancelled";
   if (run1Status === "user_cancelled" || run1Status === "paused_cancelled") run1Stopped = true;
-  if (snapHadRun2) {
-    syncPhase = "atRun2";
-  } else {
-    syncPhase = "idle";
-    busySync = false;
-  }
+  if (snapHadRun2) syncPhase = "atRun2Enter";
+  else if (snapHadRun3) syncPhase = "atRun3Enter";
+  else { syncPhase = "idle"; busySync = false; }
 };
 
-// Step 3: sync(run2) executes with either fresh DB state (REFRESH_AT_SYNC_TOP) or stale page snapshot.
-export const syncStepRun2 = () => {
-  if (syncPhase !== "atRun2") return;
-
-  // Refresh from DB at sync() entry if enabled.
+export const syncEnterRun2 = () => {
+  if (syncPhase !== "atRun2Enter") return;
   const observedOrder = REFRESH_AT_SYNC_TOP ? run2Order : snapRun2Order;
-  if (REFRESH_AT_SYNC_TOP && (observedOrder === "none" || observedOrder === "finished")) {
-    syncPhase = "idle";
-    busySync = false;
+  const skip = (REFRESH_AT_SYNC_TOP && (observedOrder === "none" || observedOrder === "finished"))
+    || (SKIP_STARTING_BEFORE_MUTATION && run2InStartingSet);
+  if (skip) {
+    if (snapHadRun3) syncPhase = "atRun3Enter";
+    else { syncPhase = "idle"; busySync = false; }
     return;
   }
-
-  // Skip in-flight startingRun before any status mutation or locate() if enabled.
-  if (SKIP_STARTING_BEFORE_MUTATION && startingRun === "run2") {
-    syncPhase = "idle";
-    busySync = false;
-    return;
-  }
-
-  // Operator pause closes active run.
-  if (paused && (run2Status === "queued" || run2Status === "running")) {
-    run2Status = "paused_cancelled";
-  }
-
-  // Locate order:
+  const inPauseGrace2 = observedOrder === "reserved" && !peerGraceExpired;
+  if (paused && !inPauseGrace2 && (run2Status === "queued" || run2Status === "running")) run2Status = "paused_cancelled";
   if (observedOrder === "reserved") {
-    // Stale snapshot has order_id = null even though DB already recorded order_id ("started").
-    if (run2Order === "started") {
-      syncUsedStaleLookup = true;
-    }
-    // Sponsor already lists booting order while startRunnerJob() is still in flight.
-    if (run2SponsorBooting && startingRun === "run2") {
-      syncRacedBooting = true;
-    }
-  } else if (observedOrder === "started") {
-    if (run2Status === "user_cancelled" || run2Status === "paused_cancelled") {
+    if (run2Order === "started") syncUsedStaleLookup = true;
+    if (run2StartPhase === "startRunnerJob" && run2InStartingSet) syncRacedBooting = true;
+  }
+  syncObsOrder = observedOrder;
+  syncPhase = "atRun2Await";
+};
+
+export const syncFinishRun2 = () => {
+  if (syncPhase !== "atRun2Await") return;
+  const refreshedOrder = run2Order;
+  if (refreshedOrder !== "none" && refreshedOrder !== "finished" && !run2InStartingSet) {
+    const inPauseGrace2 = refreshedOrder === "reserved" && !peerGraceExpired;
+    if (paused && !inPauseGrace2 && (run2Status === "queued" || run2Status === "running")) run2Status = "paused_cancelled";
+    if (syncObsOrder === "started" && (run2Status === "user_cancelled" || run2Status === "paused_cancelled")) {
+      run2Order = "finished";
+    } else if (syncObsOrder === "reserved" && refreshedOrder === "reserved" && (run2Status === "user_cancelled" || run2Status === "paused_cancelled")) {
+      // Lost/5xx order settled after cancellation (only once peer-process pause grace has expired or user cancelled).
       run2Order = "finished";
     }
   }
+  syncObsOrder = "none";
+  if (snapHadRun3) syncPhase = "atRun3Enter";
+  else { syncPhase = "idle"; busySync = false; }
+};
 
+export const syncEnterRun3 = () => {
+  if (syncPhase !== "atRun3Enter") return;
+  const observedOrder = REFRESH_AT_SYNC_TOP ? run3Order : snapRun3Order;
+  const skip = (REFRESH_AT_SYNC_TOP && (observedOrder === "none" || observedOrder === "finished"))
+    || (SKIP_STARTING_BEFORE_MUTATION && run3InStartingSet);
+  if (skip) {
+    syncPhase = "idle";
+    busySync = false;
+    return;
+  }
+  const inPauseGrace3 = observedOrder === "reserved" && !peerGraceExpired;
+  if (paused && !inPauseGrace3 && (run3Status === "queued" || run3Status === "running")) run3Status = "paused_cancelled";
+  if (observedOrder === "reserved") {
+    if (run3Order === "started") syncUsedStaleLookup = true;
+    if (run3StartPhase === "startRunnerJob" && run3InStartingSet) syncRacedBooting = true;
+  }
+  syncObsOrder = observedOrder;
+  syncPhase = "atRun3Await";
+};
+
+export const syncFinishRun3 = () => {
+  if (syncPhase !== "atRun3Await") return;
+  const refreshedOrder = run3Order;
+  if (refreshedOrder !== "none" && refreshedOrder !== "finished" && !run3InStartingSet) {
+    const inPauseGrace3 = refreshedOrder === "reserved" && !peerGraceExpired;
+    if (paused && !inPauseGrace3 && (run3Status === "queued" || run3Status === "running")) run3Status = "paused_cancelled";
+    if (syncObsOrder === "started" && (run3Status === "user_cancelled" || run3Status === "paused_cancelled")) {
+      run3Order = "finished";
+    } else if (syncObsOrder === "reserved" && refreshedOrder === "reserved" && (run3Status === "user_cancelled" || run3Status === "paused_cancelled")) {
+      run3Order = "finished";
+    }
+  }
+  syncObsOrder = "none";
   syncPhase = "idle";
   busySync = false;
 };
 
-// Safety invariants:
 export const neverCancelUnreleasedRunOnPause = () =>
-  !(run2Status === "paused_cancelled" && (run2Order === "none" || startPhase !== "idle"));
+  !(run2Status === "paused_cancelled" && (run2Order === "none" || run2StartPhase !== "idle" || (run2Order === "reserved" && !peerGraceExpired)))
+  && !(run3Status === "paused_cancelled" && (run3Order === "none" || run3StartPhase !== "idle" || (run3Order === "reserved" && !peerGraceExpired)));
 export const neverRaceWithInFlightStart = () => !syncRacedBooting;
 export const neverBypassOrderIdOnStaleSnapshot = () => !syncUsedStaleLookup;
-export const startingRunTracksStartPhase = () => (startingRun === "run2") === (startPhase !== "idle");
+export const startingRunsTrackStartPhase = () =>
+  (run2InStartingSet === (run2StartPhase !== "idle")) && (run3InStartingSet === (run3StartPhase !== "idle"));
 export const busySyncTracksSyncPhase = () => busySync === (syncPhase !== "idle");

@@ -2023,7 +2023,8 @@ test("unverified price, absent budget, or a market-side daily cap preserves queu
   await f.pump.tick();
   expect(f.live().secondsToday).toBe(0);
   expect(f.list()[0]).toMatchObject({ status: "queued", startsLimited: true });
-  expect(() => spendPolicy({ OPENCI_DAILY_UUSD: "5000001" })).toThrow();
+  expect(spendPolicy({ OPENCI_DAILY_UUSD: "5000001" }).daily).toBe(5_000_001);
+  expect(() => spendPolicy({ OPENCI_DAILY_UUSD: "10000000001" })).toThrow();
 });
 
 test("the reservation prices a job at the highest online listing the dispatch repository could pick", () => {

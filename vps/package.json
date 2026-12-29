@@ -1,0 +1,14 @@
+{
+  "name": "openci-vps",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCI dedicated KVM VPS runner agent, guest encrypted bootstrap, golden image builder, and network isolation.",
+  "scripts": {
+    "start": "bun agent/main.ts",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.0"
+  }
+}

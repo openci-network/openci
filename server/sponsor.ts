@@ -31,17 +31,17 @@ export type RunnerJob = {
  * request body (the runner configuration) nor the response message is ever repeated.
  */
 export class SponsorError extends Error {
-  constructor(readonly status: number, readonly code: string | null = null) {
+  constructor(readonly status: number, readonly code: string | null = null, readonly retrySafe?: boolean) {
     super(`sponsor HTTP ${status}${code ? ` ${code}` : ""}`);
   }
 }
 
 const ERROR_CODE = /^[a-z_]{1,40}$/;
-/** Only enough of a failed response body to hold sponsor's short error code is read; whatever remains is cancelled. */
+/** Only enough of a failed response body to hold sponsor's short error code and retry_safe flag is read; whatever remains is cancelled. */
 const MAX_ERROR_BODY = 4096;
-async function errorCode(res: Response): Promise<string | null> {
+async function errorMeta(res: Response): Promise<{ code: string | null; retrySafe?: boolean }> {
   const reader = res.body?.getReader();
-  if (!reader) return null;
+  if (!reader) return { code: null };
   const decoder = new TextDecoder();
   let text = "";
   try {
@@ -58,25 +58,37 @@ async function errorCode(res: Response): Promise<string | null> {
       }
     }
   } catch {
-    return null;
+    return { code: null };
   } finally {
     await reader.cancel().catch(() => undefined);
   }
   try {
     const body: unknown = JSON.parse(text);
-    const code = typeof body === "object" && body !== null && typeof (body as { error?: { code?: unknown } }).error?.code === "string" ? (body as { error: { code: string } }).error.code : null;
-    return code && ERROR_CODE.test(code) ? code : null;
+    const err = typeof body === "object" && body !== null && typeof (body as { error?: unknown }).error === "object" && (body as { error?: unknown }).error !== null
+      ? (body as { error: { code?: unknown; retry_safe?: unknown } }).error
+      : null;
+    const rawCode = typeof err?.code === "string" ? err.code : null;
+    const code = rawCode && ERROR_CODE.test(rawCode) ? rawCode : null;
+    const retrySafe = typeof err?.retry_safe === "boolean" ? err.retry_safe : undefined;
+    return retrySafe === undefined ? { code } : { code, retrySafe };
   } catch {
-    return null;
+    return { code: null };
   }
 }
 export type SpendPolicy = { daily: number; hourly: number };
 /** Boot and cleanup time billed around the job's own seconds. */
 export const RESERVE_MARGIN_SEC = 60;
+/** Upper sanity ceiling for external metered daily spend ($10,000/day in uUSD). */
+export const MAX_DAILY_UUSD = 10_000_000_000;
+function policyInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw === "") return fallback;
+  if (!/^\d+$/.test(raw)) throw new Error("invalid spend policy");
+  return Number(raw);
+}
 export function spendPolicy(env: Record<string, string | undefined>): SpendPolicy {
-  const daily = Number(env.OPENCI_DAILY_UUSD ?? 5_000_000);
-  const hourly = Number(env.OPENCI_HOURLY_UUSD ?? 1_800_000);
-  if (!Number.isSafeInteger(daily) || daily < 0 || daily > 5_000_000 ||
+  const daily = policyInt(env.OPENCI_DAILY_UUSD, 5_000_000);
+  const hourly = policyInt(env.OPENCI_HOURLY_UUSD, 1_800_000);
+  if (!Number.isSafeInteger(daily) || daily < 0 || daily > MAX_DAILY_UUSD ||
       !Number.isSafeInteger(hourly) || hourly <= 0 || hourly > 50_000_000) throw new Error("invalid spend policy");
   return { daily, hourly };
 }
@@ -117,7 +129,7 @@ function parseRunnerJob(raw: unknown, listings?: ReadonlyMap<string, Listing>): 
     runner: neutralRunner(v.tier, v.listing), seconds: uint(v.seconds), charged: uint(v.chargedUusd),
     // The price of the session itself, fixed when it started. sponsor counts whole uUSD per second and shows them per hour.
     rate: typeof v.usdPerHour === "number" && Number.isFinite(v.usdPerHour) && v.usdPerHour >= 0 ? Math.round(v.usdPerHour * 1e6 / 3600) : null,
-    providerListing: typeof v.listing === "string" && listings?.get(v.listing)?.provider === true, noCharge: v.noCharge != null,
+    providerListing: v.operator === true || (typeof v.listing === "string" && listings?.get(v.listing)?.provider === true), noCharge: v.noCharge != null,
   };
 }
 
@@ -180,31 +192,78 @@ function topRate(runners: unknown, tiers: readonly string[], maxUsdPerHour: numb
   return top;
 }
 
+export type PoolKind = "restricted" | "free";
+export const DEFAULT_RESTRICTED_SUPPLIERS: ReadonlySet<string> = new Set(["provider-a"]);
 export type RunnerSize = { minVcpu: number; minMemoryGiB: number };
-/** `free`: the job can start on `listing`, at `rate`. `busy`: a job has to wait for a machine. `none`: Locked machines are online, but none this big. */
-export type Room = { kind: "free"; listing: string; rate: number } | { kind: "busy" } | { kind: "none" };
+export type RoomOptions = { allowRestricted?: boolean; allowFree?: boolean; exclude?: ReadonlySet<string> };
+/** `free`: the job can start on `listing` in `pool`, at `rate`. `busy`: a job has to wait for a machine. `none`: Locked machines are online, but none this big. */
+export type Room =
+  | { kind: "free"; listing: string; rate: number; pool?: PoolKind }
+  | { kind: "busy"; restrictedBlocked?: true }
+  | { kind: "none" };
 
 const fits = (r: Record<string, unknown>, size: RunnerSize) => Number(r.vcpu) >= size.minVcpu && Number(r.memory_gib) >= size.minMemoryGiB;
 
-/** Hands out the free Locked machines, cheapest first. Each `free` answer takes one, so the next call sees one fewer. Machines that fit a size in `ahead` belong to jobs that wait longer; listings in `failing` are used last. */
-export type Rooms = (size: RunnerSize, ahead?: readonly RunnerSize[], failing?: ReadonlySet<string>) => Room;
+/** Hands out the free Locked machines (restricted pool first, then free VPS pool overflow; cheapest within each pool). Each `free` answer takes one, so the next call sees one fewer. */
+export type Rooms = ((size: RunnerSize, ahead?: readonly RunnerSize[], failing?: ReadonlySet<string>, opts?: RoomOptions) => Room) & {
+  readonly hasFreePool?: boolean;
+  readonly hasRestrictedPool?: boolean;
+};
 
-export function lockedRooms(runners: unknown[], hourlyUusd: number): Rooms {
+export function lockedRooms(runners: unknown[], hourlyUusd: number, restrictedSuppliers: ReadonlySet<string> = DEFAULT_RESTRICTED_SUPPLIERS): Rooms {
   const online = runners.filter((r): r is Record<string, unknown> => {
     if (!record(r) || r.tier !== "locked" || typeof r.slug !== "string" || r.test_only || r.status === "offline") return false;
+    if (r.offered === false) return false;
+    // Live Sponsor /api/market reports "vm" for KVM/Firecracker Locked VMs and "microvm" for Firecracker microVMs;
+    // reject only non-VM isolations such as "container" / "docker".
+    if (r.isolation != null && r.isolation !== "microvm" && r.isolation !== "vm") return false;
     const rate = rateOf(r);
     return rate !== null && rate * 3600 <= hourlyUusd;
-  }).map((r) => ({ machine: r, slug: String(r.slug), rate: rateOf(r)!, free: r.takes_job === true ? Number(r.free) : 0 }));
-  return (size, ahead = [], failing = new Set()) => {
+  }).map((r) => {
+    // Sponsor /api/market returns provider: null for Linux VPS lender devices (lender_devices) and a provider name
+    // for cloud API runners (provider-a, provider-c, gcp, ...). Only suppliers listed in restrictedSuppliers (default: provider-a)
+    // stay in the restricted serial-boot / 1-per-repo pool; Linux VPS lenders and non-restricted cloud boxes enter the free pool.
+    // Operators can opt into restricting lenders by adding "lender" to OPENCI_RESTRICTED_PROVIDERS.
+    const supplier = typeof r.provider === "string" && r.provider.trim().length > 0 ? r.provider.trim().toLowerCase() : "lender";
+    const pool: PoolKind = restrictedSuppliers.has(supplier) ? "restricted" : "free";
+    return { machine: r, slug: String(r.slug), rate: rateOf(r)!, free: r.takes_job === true ? Number(r.free) : 0, pool };
+  });
+  const hasFreePool = online.some((l) => l.pool === "free");
+  const hasRestrictedPool = online.some((l) => l.pool === "restricted");
+  const fn = ((size, ahead = [], failing = new Set(), opts = {}) => {
+    const allowRestricted = opts.allowRestricted ?? true;
+    const allowFree = opts.allowFree ?? true;
+    const exclude = opts.exclude;
     const fitting = online.filter((l) => fits(l.machine, size));
     if (online.length > 0 && fitting.length === 0) return { kind: "none" };
-    const free = fitting.filter((l) => l.free > 0 && !ahead.some((waiting) => fits(l.machine, waiting)));
-    if (free.length === 0) return { kind: "busy" };
-    const last = (l: (typeof free)[number]) => Number(failing.has(l.slug));
-    const pick = free.reduce((a, b) => (last(b) - last(a) || b.rate - a.rate) < 0 ? b : a);
-    pick.free--;
-    return { kind: "free", listing: pick.slug, rate: pick.rate };
-  };
+    const pickFrom = (pool: PoolKind) => {
+      const available = fitting.filter((l) => l.pool === pool && l.free > 0 && !ahead.some((waiting) => fits(l.machine, waiting)) && (!exclude || !exclude.has(l.slug)));
+      if (available.length === 0) return null;
+      const last = (l: (typeof available)[number]) => Number(failing.has(l.slug));
+      return available.reduce((a, b) => (last(b) - last(a) || b.rate - a.rate) < 0 ? b : a);
+    };
+    if (allowRestricted) {
+      const restricted = pickFrom("restricted");
+      if (restricted) {
+        restricted.free--;
+        return { kind: "free", listing: restricted.slug, rate: restricted.rate, pool: "restricted" };
+      }
+    }
+    if (allowFree) {
+      const free = pickFrom("free");
+      if (free) {
+        free.free--;
+        return { kind: "free", listing: free.slug, rate: free.rate, pool: "free" };
+      }
+    }
+    if (!allowRestricted && pickFrom("restricted") !== null) {
+      return { kind: "busy", restrictedBlocked: true };
+    }
+    return { kind: "busy" };
+  }) as Rooms & { hasFreePool: boolean; hasRestrictedPool: boolean };
+  Object.defineProperty(fn, "hasFreePool", { value: hasFreePool });
+  Object.defineProperty(fn, "hasRestrictedPool", { value: hasRestrictedPool });
+  return fn;
 }
 
 export function marketSnapshot(raw: unknown, policy: SpendPolicy, repo = DISPATCH_REPO): Market {
@@ -219,7 +278,7 @@ export function marketSnapshot(raw: unknown, policy: SpendPolicy, repo = DISPATC
   const listings = new Map<string, Listing>();
   for (const r of Array.isArray(raw.runners) ? raw.runners : []) {
     if (!record(r) || typeof r.slug !== "string" || r.slug.length === 0) continue;
-    listings.set(r.slug, { provider: r.provider != null && r.provider !== "", rate: rateOf(r) });
+    listings.set(r.slug, { provider: (r.provider != null && r.provider !== "") || r.operator === true, rate: rateOf(r) });
   }
   let oldestCreated: number | null = null;
   for (const v of raw.jobs) {
@@ -253,7 +312,10 @@ export class Sponsor {
       headers: { authorization: `Bearer ${this.#key}`, "content-type": "application/json" },
       body: method === "POST" ? JSON.stringify(body) : undefined,
     });
-    if (!res.ok) throw new SponsorError(res.status, await errorCode(res));
+    if (!res.ok) {
+      const meta = await errorMeta(res);
+      throw new SponsorError(res.status, meta.code, meta.retrySafe);
+    }
     const data: unknown = await res.json();
     return data;
   }
@@ -262,11 +324,11 @@ export class Sponsor {
     return marketSnapshot(await this.request("/api/ci", "GET"), this.policy, this.repo);
   }
 
-  /** The Locked machines free now. */
-  async lockedRooms(): Promise<Rooms> {
+  /** The Locked machines free now, classified into restricted vs free VPS pools. */
+  async lockedRooms(restrictedSuppliers: ReadonlySet<string> = DEFAULT_RESTRICTED_SUPPLIERS): Promise<Rooms> {
     const data = await this.request("/api/market", "GET");
     if (!record(data) || !Array.isArray(data.runners)) throw new Error("invalid sponsor response");
-    return lockedRooms(data.runners, this.policy.hourly);
+    return lockedRooms(data.runners, this.policy.hourly, restrictedSuppliers);
   }
 
   /** One order by its number. /api/ci lists only the 50 newest of the whole account, so a long job can drop off it while it runs. */

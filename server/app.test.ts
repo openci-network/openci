@@ -5613,8 +5613,8 @@ describe("remediation regression tests", () => {
       headers: { "x-github-event": "repository", "x-github-delivery": "delivery-repo-priv-1", "x-hub-signature-256": signWith(privBody, runnersSecret) },
     }));
     expect(resPriv.status).toBe(200);
-    expect(await resPriv.json()).toEqual({ ignored: "action" });
-    expect(db.query<{ status: string }, []>("SELECT status FROM runs WHERE id = 'jit-org-1'").get()?.status).toBe("queued");
+    expect(await resPriv.json()).toEqual({ privatized: true });
+    expect(db.query<{ status: string; is_private: number }, []>("SELECT status, is_private FROM runs WHERE id = 'jit-org-1'").get()).toEqual({ status: "queued", is_private: 1 });
 
     const delBody = JSON.stringify({ action: "deleted", installation: { id: 77 }, repository: { id: 99, full_name: "acme/pub" } });
     const resDel = await rApp.fetch(new Request(`${ORIGIN}/webhooks/runners`, {
@@ -5678,6 +5678,205 @@ describe("remediation regression tests", () => {
     finishCleanup();
     await settling;
     expect(cleanupDone).toBe(true);
+  });
+
+  test("CR-1/4: kickRevokes skips a token cancelled by concurrent login before calling GitHub, and PendingRevocations.due skips corrupt rows without duplicates", async () => {
+    // 1. PendingRevocations.due(0) returns [] and skips corrupt rows without re-reading earlier valid rows
+    const mem = openDb(":memory:");
+    try {
+      let now = 1_000_000;
+      const rev = new PendingRevocations(mem, "test-secret", () => now);
+      rev.add("tok-a", 0);
+      now += 1;
+      mem.run("INSERT INTO pending_revocations(token_hash, sealed, attempts, next_attempt_at, created_at, expires_at) VALUES ('corrupt_hash', 'not-valid-cipher', 0, ?, ?, ?)", [now, now, now + 60_000]);
+      now += 1;
+      rev.add("tok-b", 0);
+      expect(rev.due(0)).toEqual([]);
+      expect(rev.due(2)).toEqual(["tok-a", "tok-b"]);
+      expect(rev.has("tok-a")).toBe(true);
+      rev.done("tok-a");
+      expect(rev.has("tok-a")).toBe(false);
+    } finally {
+      mem.close();
+    }
+
+    // 2. Concurrent login clears pending revocation of tok-jimin while batch[0] probe is in flight
+    const s1 = await session("code-jimin");
+    const revocations = new PendingRevocations(db, config.github.clientSecret, () => clock);
+    db.run("DELETE FROM pending_revocations");
+    github.revoked.length = 0;
+    const blockGate = gate();
+    github.revoke = async (tok) => {
+      if (tok === "tok-block-0") {
+        blockGate.enter();
+        await blockGate.released;
+      }
+      github.revoked.push(tok);
+    };
+    revocations.add("tok-block-0", 0);
+    clock += 1;
+    revocations.add("tok-jimin", 0);
+    app.tick();
+    await blockGate.entered;
+    // While batch[0] probe is in flight, user logs in with tok-jimin, removing it from pending_revocations
+    await login("code-jimin");
+    blockGate.leave();
+    await app.settle();
+    expect(github.revoked).toEqual(["tok-block-0"]);
+    expect(s1.cookie).toBeTruthy();
+  });
+
+  test("CR-14: runners & personal webhooks invalidate cached tokens and cancel active personal runs; GitHub installation webhook clears user caches", async () => {
+    const runnersSecret = "runners-hook-secret";
+    const personalSecret = "personal-hook-secret";
+    const signWith = (raw: string, secret: string) => `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`;
+    const invalidatedInstalls: string[] = [];
+    const invalidatedRepos: string[] = [];
+    const fakeRunners = {
+      hearNames: () => {},
+      installUrl: () => "https://github.test/apps/openci-runners",
+      verifyWebhook: (raw: string, sig: string) => sig === signWith(raw, runnersSecret),
+      adminRepository: async () => null,
+      invalidateInstallation: (id: number) => invalidatedInstalls.push(`org:${id}`),
+      invalidateRepo: (id: number, repoId: number) => invalidatedRepos.push(`org:${id}:${repoId}`),
+    };
+    const fakePersonal = {
+      hearNames: () => {},
+      installUrl: () => "https://github.test/apps/openci-personal",
+      verifyWebhook: (raw: string, sig: string) => sig === signWith(raw, personalSecret),
+      adminRepository: async () => null,
+      invalidateInstallation: (id: number) => invalidatedInstalls.push(`personal:${id}`),
+      invalidateRepo: (id: number, repoId: number) => invalidatedRepos.push(`personal:${id}:${repoId}`),
+    };
+    const rApp = createApp({ config, db, github, runners: fakeRunners, personalRunners: fakePersonal, now: () => clock });
+    db.run("INSERT OR IGNORE INTO repos(id, full_name, installation_id, default_branch, updated_at) VALUES (201, 'alice/solo', 88, 'main', 1)");
+    db.run("INSERT INTO runs(id, repo_id, repo, sha, status, created_at, source, gh_install, gh_personal) VALUES ('jit-p-1', 201, 'alice/solo', ?, 'queued', 1, 'jit', 88, 1)", [SHA_A]);
+
+    // Personal installation_repositories removed (even without full_name) invalidates personal repo token and cancels active personal run
+    const pRemBody = JSON.stringify({ action: "removed", installation: { id: 88 }, repositories_removed: [{ id: 201 }] });
+    const pRemRes = await rApp.fetch(new Request(`${ORIGIN}/webhooks/runners`, {
+      method: "POST",
+      body: pRemBody,
+      headers: { "x-github-event": "installation_repositories", "x-github-delivery": "delivery-p-rem-1", "x-hub-signature-256": signWith(pRemBody, personalSecret) },
+    }));
+    expect(pRemRes.status).toBe(200);
+    expect(invalidatedRepos).toEqual(["personal:88:201"]);
+    expect(db.query<{ status: string }, []>("SELECT status FROM runs WHERE id = 'jit-p-1'").get()?.status).toBe("cancelled");
+
+    // Org installation suspend and delete webhooks invalidate cached org installation tokens
+    const orgSuspBody = JSON.stringify({ action: "suspend", installation: { id: 77, account: { login: "acme", type: "Organization" } } });
+    const orgDelBody = JSON.stringify({ action: "deleted", installation: { id: 77, account: { login: "acme", type: "Organization" } } });
+    for (const [delivery, body] of [["delivery-org-susp-1", orgSuspBody], ["delivery-org-del-1", orgDelBody]] as const) {
+      const res = await rApp.fetch(new Request(`${ORIGIN}/webhooks/runners`, {
+        method: "POST",
+        body,
+        headers: { "x-github-event": "installation", "x-github-delivery": delivery, "x-hub-signature-256": signWith(body, runnersSecret) },
+      }));
+      expect(res.status).toBe(200);
+    }
+    expect(invalidatedInstalls).toEqual(["org:77", "org:77"]);
+
+    // Main GitHub installation deleted webhook clears /api/repos cache
+    let accountCalls = 0;
+    github.accounts = async () => { accountCalls++; return []; };
+    const s = await session();
+    expect((await rApp.fetch(new Request(`${ORIGIN}/api/repos`, { headers: { cookie: s.cookie } }))).status).toBe(200);
+    expect((await rApp.fetch(new Request(`${ORIGIN}/api/repos`, { headers: { cookie: s.cookie } }))).status).toBe(200);
+    expect(accountCalls).toBe(1);
+    const ghDelBody = JSON.stringify({ action: "deleted", installation: { id: 5 } });
+    expect((await rApp.fetch(new Request(`${ORIGIN}/webhooks/github`, {
+      method: "POST",
+      body: ghDelBody,
+      headers: { "x-github-event": "installation", "x-github-delivery": "delivery-gh-del-1", "x-hub-signature-256": signWith(ghDelBody, WEBHOOK_SECRET) },
+    }))).status).toBe(200);
+    expect((await rApp.fetch(new Request(`${ORIGIN}/api/repos`, { headers: { cookie: s.cookie } }))).status).toBe(200);
+    expect(accountCalls).toBe(2);
+
+    // Positive GitHub webhooks (installation.created, installation_repositories.added) also clear /api/repos cache
+    const ghCreatedBody = JSON.stringify({ action: "created", installation: { id: 6 } });
+    expect((await rApp.fetch(new Request(`${ORIGIN}/webhooks/github`, {
+      method: "POST",
+      body: ghCreatedBody,
+      headers: { "x-github-event": "installation", "x-github-delivery": "delivery-gh-created-1", "x-hub-signature-256": signWith(ghCreatedBody, WEBHOOK_SECRET) },
+    }))).status).toBe(200);
+    expect((await rApp.fetch(new Request(`${ORIGIN}/api/repos`, { headers: { cookie: s.cookie } }))).status).toBe(200);
+    expect(accountCalls).toBe(3);
+
+    const ghAddedBody = JSON.stringify({ action: "added", installation: { id: 6 }, repositories_added: [{ id: 301 }] });
+    expect((await rApp.fetch(new Request(`${ORIGIN}/webhooks/github`, {
+      method: "POST",
+      body: ghAddedBody,
+      headers: { "x-github-event": "installation_repositories", "x-github-delivery": "delivery-gh-added-1", "x-hub-signature-256": signWith(ghAddedBody, WEBHOOK_SECRET) },
+    }))).status).toBe(200);
+    expect((await rApp.fetch(new Request(`${ORIGIN}/api/repos`, { headers: { cookie: s.cookie } }))).status).toBe(200);
+    expect(accountCalls).toBe(4);
+
+    // Runner installation unsuspend / new_permissions_accepted also invalidate cached tokens
+    const orgUnsuspBody = JSON.stringify({ action: "unsuspend", installation: { id: 77, account: { login: "acme", type: "Organization" } } });
+    const orgPermsBody = JSON.stringify({ action: "new_permissions_accepted", installation: { id: 77, account: { login: "acme", type: "Organization" } } });
+    for (const [delivery, body] of [["delivery-org-unsusp-1", orgUnsuspBody], ["delivery-org-perms-1", orgPermsBody]] as const) {
+      expect((await rApp.fetch(new Request(`${ORIGIN}/webhooks/runners`, {
+        method: "POST",
+        body,
+        headers: { "x-github-event": "installation", "x-github-delivery": delivery, "x-hub-signature-256": signWith(body, runnersSecret) },
+      }))).status).toBe(200);
+    }
+    expect(invalidatedInstalls).toEqual(["org:77", "org:77", "org:77", "org:77"]);
+
+    // handleRunnerRepoLoss scopes run cancellation by gh_install (repo 202 on install 99 survives removal from install 88)
+    db.run("INSERT OR IGNORE INTO repos(id, full_name, installation_id, default_branch, updated_at) VALUES (202, 'alice/dual', 88, 'main', 1)");
+    db.run("INSERT INTO runs(id, repo_id, repo, sha, status, created_at, source, gh_install, gh_personal) VALUES ('jit-inst-88', 202, 'alice/dual', ?, 'queued', 1, 'jit', 88, 1)", [SHA_A]);
+    db.run("INSERT INTO runs(id, repo_id, repo, sha, status, created_at, source, gh_install, gh_personal) VALUES ('jit-inst-99', 202, 'alice/dual', ?, 'queued', 1, 'jit', 99, 1)", [SHA_B]);
+    const scopedRemBody = JSON.stringify({ action: "removed", installation: { id: 88 }, repositories_removed: [{ id: 202 }] });
+    expect((await rApp.fetch(new Request(`${ORIGIN}/webhooks/runners`, {
+      method: "POST",
+      body: scopedRemBody,
+      headers: { "x-github-event": "installation_repositories", "x-github-delivery": "delivery-scoped-rem-1", "x-hub-signature-256": signWith(scopedRemBody, personalSecret) },
+    }))).status).toBe(200);
+    expect(db.query<{ status: string }, []>("SELECT status FROM runs WHERE id = 'jit-inst-88'").get()?.status).toBe("cancelled");
+    expect(db.query<{ status: string }, []>("SELECT status FROM runs WHERE id = 'jit-inst-99'").get()?.status).toBe("queued");
+  });
+
+  test("PendingRevocations.due guards non-positive/NaN limits and kickRevokes skips deferred or expired tokens via isDue", async () => {
+    const mem = openDb(":memory:");
+    try {
+      let now = 1_000_000;
+      const rev = new PendingRevocations(mem, "test-secret", () => now);
+      rev.add("tok-deferred", 0);
+      rev.failed("tok-deferred"); // bumps next_attempt_at into future
+      expect(rev.due(Number.NaN)).toEqual([]);
+      expect(rev.due(-5)).toEqual([]);
+      expect(rev.due(1.5)).toEqual([]);
+      expect(rev.has("tok-deferred")).toBe(true);
+      expect(rev.isDue("tok-deferred")).toBe(false);
+      now += PENDING_REVOKE_RETRY_BASE_MS;
+      expect(rev.isDue("tok-deferred")).toBe(true);
+    } finally {
+      mem.close();
+    }
+
+    // If batch[1] gets deferred (next_attempt_at pushed into future) while batch[0] probe is in flight, kickRevokes skips it
+    const revocations = new PendingRevocations(db, config.github.clientSecret, () => clock);
+    db.run("DELETE FROM pending_revocations");
+    github.revoked.length = 0;
+    const blockGate = gate();
+    github.revoke = async (tok) => {
+      if (tok === "tok-probe-0") {
+        blockGate.enter();
+        await blockGate.released;
+      }
+      github.revoked.push(tok);
+    };
+    revocations.add("tok-probe-0", 0);
+    clock += 1;
+    revocations.add("tok-defer-1", 0);
+    app.tick();
+    await blockGate.entered;
+    // Another worker/path defers tok-defer-1 before batch[0] completes
+    revocations.failed("tok-defer-1");
+    blockGate.leave();
+    await app.settle();
+    expect(github.revoked).toEqual(["tok-probe-0"]);
   });
 });
 

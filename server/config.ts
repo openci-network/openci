@@ -36,6 +36,12 @@ export type Config = {
   runners?: RunnersConfig | null;
   // 개인 계정 저장소용 앱. 저장소 Administration 권한이 있어야 해서 조직용 앱과 나눈다. 없으면 개인 계정의 job 은 받지 않는다.
   personalRunners?: RunnersConfig | null;
+  // 유료 계정용 자체 KVM VPS 에이전트 인증 토큰(선택, 단일 노드용). 32자 이상.
+  vpsAgentToken?: string | null;
+  // 노드별 VPS 에이전트 토큰(선택, 'node-id:token,...'). 설정 시 각 노드는 자기 토큰으로만 bootstrap/heartbeat 인증 가능.
+  vpsNodeTokens?: ReadonlyMap<string, string>;
+  // VPS 노드·계정 플랜 관리 API(/internal/vps/nodes, /internal/plans/:userId) 전용 관리자 토큰(선택). 32자 이상, 에이전트 토큰과 분리.
+  vpsAdminToken?: string | null;
   publicRepos: boolean;
   // 체크 방식(OpenCI 가 손님 워크플로를 읽어 대신 돌리는 실행)은 끝났다. 운영에서 켜는 설정은 없고 loadConfig 도 넣지 않는다.
   // 이미 발주한 실행을 정산하는 코드를 시험할 때만 true 로 둔다. 그 코드를 지울 때 함께 지운다.
@@ -51,8 +57,22 @@ export type Config = {
   unmatchedResultsPerDay?: number;
   // 메모리·디스크가 모자라 끝난 실행을 한 계정에 하루(UTC) 동안 무료로 하는 기기 시간(초). 없으면 DEFAULT_FREE_SHORTAGE_SEC.
   freeShortageSecPerDay?: number;
-  // 사용자별 동시 점유 한도 예외(user id -> 개수). 목록에 없는 사용자는 DEFAULT_USER_CONCURRENCY.
+  // 사용자별 동시 점유 한도 예외(user id -> 개수). 목록에 없는 사용자는 DEFAULT_USER_CONCURRENCY(디스패치) / jitAccountConcurrency(JIT).
   userConcurrency?: ReadonlyMap<number, number>;
+  // 무료 계정의 전체 동시 JIT 잡 상한(모든 저장소 합산). 기본 DEFAULT_JIT_ACCOUNT_CONCURRENCY(2). 하루 사용량 제한은 없음.
+  jitAccountConcurrency?: number;
+  // 한 틱에서 병렬 기동할 최대 JIT 잡 수(자유 풀 기준; 제한 풀은 항상 1대 직렬). 기본 DEFAULT_JIT_MAX_CONCURRENT_STARTS(8).
+  jitMaxConcurrentStarts?: number;
+  // 제한 풀(전역 직렬 부팅 1대 + 저장소당 1대)로 분류할 공급처 이름(소문자). 기본 'provider-a'.
+  restrictedProviders?: ReadonlySet<string>;
+  // 정상 실행(running) 중인 JIT 주문의 공급자 폴링 최소 간격(ms). 기본 DEFAULT_JIT_RUNNING_POLL_MS(15000).
+  jitRunningPollMs?: number;
+  // 공급자별 시작 최소 간격(ms). Sponsor lockstep 방지용 선택 값(기본 0).
+  sponsorStartPacingMs?: number;
+  // Sponsor 10분 롤링 시작 횟수 선택 브레이크(미설정 또는 0 이면 무제한 Infinity).
+  sponsorStartsPer10Min?: number;
+  // 공개·사용자 응답 인메모리 캐시 TTL(ms). 0 이면 캐시 비활성.
+  cacheTtlMs?: { activity: number; credits: number; workerOnline: number; repos: number };
   // 병렬 작업을 켤 저장소(owner/name, 소문자). 비어 있으면 꺼짐.
   parallelRepos?: ReadonlySet<string>;
   // 계정당 동시 작업 한도. 없으면 DEFAULT_PARALLEL_ACCOUNT_JOBS.
@@ -93,13 +113,39 @@ export const DEFAULT_DISPATCH_LANES = 3;
 export const DEFAULT_PARALLEL_DISPATCH_LANES = 7;
 /** sponsor lists only the 50 newest orders of the account. Orders sent in one tick must all be on that list once, or their numbers are never learned; runs-on orders share it. */
 export const MAX_DISPATCH_LANES = 40;
+export const MAX_USER_CONCURRENCY = 1000;
 export const DEFAULT_USER_CONCURRENCY = 1;
+export const DEFAULT_JIT_ACCOUNT_CONCURRENCY = 2;
+export const DEFAULT_JIT_MAX_CONCURRENT_STARTS = 8;
+export const MAX_JIT_CONCURRENT_STARTS = 100;
+export const DEFAULT_JIT_RUNNING_POLL_MS = 15_000;
+export const DEFAULT_RESTRICTED_PROVIDERS: ReadonlySet<string> = new Set(["provider-a"]);
+export const DEFAULT_CACHE_TTL_MS = { activity: 3_000, credits: 10_000, workerOnline: 3_000, repos: 45_000 } as const;
 export const DEFAULT_UNMATCHED_RESULTS = 3;
 export const DEFAULT_FREE_SHORTAGE_SEC = 10_800;
 export const DEFAULT_PARALLEL_ACCOUNT_JOBS = 4;
 export const PUBLIC_JOB_TIMEOUT_SEC = 10800;
 
 export const REPO_FULL_NAME = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})$/;
+const VPS_NODE_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+// 항목은 `node-id:token`(쉼표 구분). 노드별 토큰을 분리해 한 노드가 다른 노드의 heartbeat/bootstrap을 위조하지 못하게 한다.
+export function parseVpsNodeTokens(raw: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const part of raw.split(",")) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const colon = entry.indexOf(":");
+    if (colon <= 0) throw new Error("OPENCI_VPS_NODE_TOKENS entry must be nodeId:token");
+    const nodeId = entry.slice(0, colon).trim();
+    const token = entry.slice(colon + 1).trim();
+    if (!VPS_NODE_ID.test(nodeId) || token.length < 32 || out.has(nodeId)) {
+      throw new Error(`OPENCI_VPS_NODE_TOKENS entry is invalid for node: ${nodeId || "(empty)"}`);
+    }
+    out.set(nodeId, token);
+  }
+  return out;
+}
 
 // 항목은 `owner/name` 또는 `owner/name:go`. 승인된 템플릿은 go 하나뿐이다.
 export function parseAllowlist(raw: string): Set<string> {
@@ -125,7 +171,7 @@ export function parseUserConcurrency(raw: string): Map<number, number> {
     const match = /^([1-9]\d*):([1-9]\d*)$/.exec(entry);
     const user = Number(match?.[1]);
     const limit = Number(match?.[2]);
-    if (!match || !Number.isSafeInteger(user) || limit > MAX_DISPATCH_LANES || out.has(user)) {
+    if (!match || !Number.isSafeInteger(user) || limit > MAX_USER_CONCURRENCY || out.has(user)) {
       throw new Error(`OPENCI_USER_CONCURRENCY entry is invalid: ${entry}`);
     }
     out.set(user, limit);
@@ -143,6 +189,21 @@ export function parseParallelRepos(raw: string): Set<string> {
     out.add(entry.toLowerCase());
   }
   return out;
+}
+
+const PROVIDER_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+// 제한 풀(전역 직렬 부팅 1대 + 저장소당 1대) 대상 공급처 목록. 미지정 시 기본 'provider-a'.
+export function parseRestrictedProviders(raw: string | undefined): Set<string> {
+  if (raw === undefined || raw.trim() === "") return new Set(DEFAULT_RESTRICTED_PROVIDERS);
+  const out = new Set<string>();
+  for (const part of raw.split(",")) {
+    const entry = part.trim().toLowerCase();
+    if (!entry) continue;
+    if (!PROVIDER_SLUG.test(entry)) throw new Error(`OPENCI_RESTRICTED_PROVIDERS entry is invalid: ${entry}`);
+    out.add(entry);
+  }
+  return out.size > 0 ? out : new Set(DEFAULT_RESTRICTED_PROVIDERS);
 }
 
 function parallelAccountJobs(raw: string | undefined): number {
@@ -172,6 +233,28 @@ function unmatchedResults(raw: string | undefined): number {
   if (raw === undefined || raw === "") return DEFAULT_UNMATCHED_RESULTS;
   if (!/^\d{1,4}$/.test(raw)) throw new Error("OPENCI_UNMATCHED_RESULTS_PER_DAY must be an integer from 0 to 9999");
   return Number(raw);
+}
+
+export const MAX_SPONSOR_STARTS_PER_10M = 10_000;
+
+function sponsorStartsPer10Min(raw: string | undefined): number {
+  if (raw === undefined || raw === "" || raw === "0") return Infinity;
+  if (!/^[1-9]\d*$/.test(raw)) {
+    throw new Error(`OPENCI_SPONSOR_STARTS_PER_10M must be 0 (unlimited) or an integer from 1 to ${MAX_SPONSOR_STARTS_PER_10M}`);
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n > MAX_SPONSOR_STARTS_PER_10M) {
+    throw new Error(`OPENCI_SPONSOR_STARTS_PER_10M must be 0 (unlimited) or an integer from 1 to ${MAX_SPONSOR_STARTS_PER_10M}`);
+  }
+  return n;
+}
+
+function boundedInt(raw: string | undefined, name: string, fallback: number, min: number, max: number): number {
+  if (raw === undefined || raw === "") return fallback;
+  if (!/^\d+$/.test(raw)) throw new Error(`${name} must be an integer from ${min} to ${max}`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${name} must be an integer from ${min} to ${max}`);
+  return value;
 }
 
 // 비밀값은 NAME_FILE(파일 경로)을 우선하고 없을 때만 NAME 환경변수를 쓴다.
@@ -272,6 +355,18 @@ export function loadConfig(env: Record<string, string | undefined>): ConfigResul
   const previousClientSecret = secret(env, "GITHUB_CLIENT_SECRET_PREVIOUS");
   const workerToken = values.workerToken!;
   if (workerToken.length < 32) throw new Error("OPENCI_WORKER_TOKEN must be at least 32 characters");
+  const vpsAgentToken = secret(env, "OPENCI_VPS_AGENT_TOKEN") ?? null;
+  if (vpsAgentToken !== null && vpsAgentToken.length < 32) throw new Error("OPENCI_VPS_AGENT_TOKEN must be at least 32 characters");
+  const vpsNodeTokens = parseVpsNodeTokens(secret(env, "OPENCI_VPS_NODE_TOKENS") ?? "");
+  const vpsAdminToken = secret(env, "OPENCI_VPS_ADMIN_TOKEN") ?? null;
+  if (vpsAdminToken !== null && vpsAdminToken.length < 32) throw new Error("OPENCI_VPS_ADMIN_TOKEN must be at least 32 characters");
+  if (vpsAdminToken !== null && (vpsAdminToken === vpsAgentToken || [...vpsNodeTokens.values()].includes(vpsAdminToken))) {
+    throw new Error("OPENCI_VPS_ADMIN_TOKEN must be distinct from VPS agent/node tokens");
+  }
+  const uniqueNodeTokens = new Set(vpsNodeTokens.values());
+  if (uniqueNodeTokens.size !== vpsNodeTokens.size) {
+    throw new Error("OPENCI_VPS_NODE_TOKENS must use a distinct token per node");
+  }
   const port = Number(env.OPENCI_PORT ?? 8787);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("OPENCI_PORT is invalid");
   const parallelRepos = parseParallelRepos(env.OPENCI_PARALLEL_REPOS ?? "");
@@ -297,6 +392,9 @@ export function loadConfig(env: Record<string, string | undefined>): ConfigResul
       },
       runners,
       personalRunners,
+      vpsAgentToken,
+      vpsNodeTokens,
+      vpsAdminToken,
       publicRepos,
       sponsorOnly: optIn(env, "OPENCI_SPONSOR_ONLY"),
       stopFile: env.OPENCI_STOP_FILE || null,
@@ -307,6 +405,13 @@ export function loadConfig(env: Record<string, string | undefined>): ConfigResul
       unmatchedResultsPerDay: unmatchedResults(env.OPENCI_UNMATCHED_RESULTS_PER_DAY),
       freeShortageSecPerDay: freeShortageSec(env.OPENCI_FREE_SHORTAGE_SEC_PER_DAY),
       userConcurrency,
+      jitAccountConcurrency: boundedInt(env.OPENCI_JIT_ACCOUNT_CONCURRENCY, "OPENCI_JIT_ACCOUNT_CONCURRENCY", DEFAULT_JIT_ACCOUNT_CONCURRENCY, 1, MAX_USER_CONCURRENCY),
+      jitMaxConcurrentStarts: boundedInt(env.OPENCI_JIT_MAX_CONCURRENT_STARTS, "OPENCI_JIT_MAX_CONCURRENT_STARTS", DEFAULT_JIT_MAX_CONCURRENT_STARTS, 1, MAX_JIT_CONCURRENT_STARTS),
+      restrictedProviders: parseRestrictedProviders(env.OPENCI_RESTRICTED_PROVIDERS),
+      jitRunningPollMs: boundedInt(env.OPENCI_JIT_RUNNING_POLL_MS, "OPENCI_JIT_RUNNING_POLL_MS", DEFAULT_JIT_RUNNING_POLL_MS, 0, 20_000),
+      sponsorStartPacingMs: boundedInt(env.OPENCI_SPONSOR_START_PACING_MS, "OPENCI_SPONSOR_START_PACING_MS", 0, 0, 60_000),
+      sponsorStartsPer10Min: sponsorStartsPer10Min(env.OPENCI_SPONSOR_STARTS_PER_10M),
+      cacheTtlMs: { ...DEFAULT_CACHE_TTL_MS },
       parallelRepos,
       parallelAccountJobs: parallelAccountJobs(env.OPENCI_PARALLEL_ACCOUNT_JOBS),
       leaseTtlMs: 60_000,

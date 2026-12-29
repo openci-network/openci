@@ -71,8 +71,8 @@ export class GitHubError extends Error {
 
 /** The installation no longer covers the repository (HTTP 404/422), or the repository is no longer public. */
 export class RepoUnavailableError extends GitHubError {
-  constructor(message: string, status?: number) {
-    super(message, status)
+  constructor(message: string, status?: number, suspended = false) {
+    super(message, status, suspended)
     this.name = 'RepoUnavailableError'
   }
 }
@@ -92,6 +92,10 @@ const TIMEOUT_MS = 10_000
 const MAX_LINK_PAGES = 10
 const GROUP_CACHE_TTL_MS = 5 * 60_000
 const MAX_GROUP_CACHE_ENTRIES = 2000
+// 조직 RunnersApp 설치 토큰 인메모리 캐시(GitHub 유효기간 60분 중 45분만 재사용). 개인 앱 administration:write 토큰은 캐시하지 않는다.
+const INSTALL_TOKEN_TTL_MS = 45 * 60_000
+const INSTALL_TOKEN_SAFETY_MS = 5 * 60_000
+const MAX_TOKEN_CACHE_ENTRIES = 5000
 /** After this long in one check(), no further duplicate is closed: with the last request it must end well within CHECK_LEASE_MS. */
 const CLEANUP_MS = 60_000
 const PAGE_SIZE = 100
@@ -484,8 +488,8 @@ class AppTransport {
     return timingSafeEqual(expected, Buffer.from(match[1]!, 'hex'))
   }
 
-  /** A short-lived installation token, optionally limited to one repository. It is never cached and no public method returns it. */
-  async token(installationId: number, permissions: Permissions, repositoryId?: number): Promise<string> {
+  /** A short-lived installation token, optionally limited to one repository, along with GitHub's expires_at when provided. */
+  async tokenWithExpiry(installationId: number, permissions: Permissions, repositoryId?: number): Promise<{ token: string; expiresAt: number | null }> {
     const created = await this.unlessGone(
       this.json(
         `${API}/app/installations/${installationId}/access_tokens`,
@@ -494,7 +498,13 @@ class AppTransport {
       ),
     )
     if (!isObject(created) || !isText(created.token)) throw new GitHubError('invalid GitHub response')
-    return created.token
+    const parsedExpiry = isText(created.expires_at) ? Date.parse(created.expires_at) : NaN
+    return { token: created.token, expiresAt: Number.isNaN(parsedExpiry) ? null : parsedExpiry }
+  }
+
+  /** A short-lived installation token, optionally limited to one repository. */
+  async token(installationId: number, permissions: Permissions, repositoryId?: number): Promise<string> {
+    return (await this.tokenWithExpiry(installationId, permissions, repositoryId)).token
   }
 
   /**
@@ -544,7 +554,7 @@ class AppTransport {
       return await work
     } catch (error) {
       if (error instanceof GitHubError && error.status !== undefined && (GONE_STATUSES.has(error.status) || error.suspended)) {
-        throw new RepoUnavailableError(error.message, error.status)
+        throw new RepoUnavailableError(error.message, error.status, error.suspended)
       }
       throw error
     }
@@ -642,6 +652,10 @@ export class RunnersApp {
   readonly #groups = new Map<string, { id: number; at: number }>()
   /** Group creation in flight per cache key, shared by concurrent calls that listed before it existed. */
   readonly #creatingGroups = new Map<string, Promise<number>>()
+  /** In-memory cache of installation tokens (org runners & single-repo actions:read) to stay well under GitHub's 15k/hr App JWT limit. */
+  readonly #tokens = new Map<string, { token: string; expiresAt: number }>()
+  /** Singleflight token mint entries per cache key; invalidated entries are deleted immediately so new callers never coalesce onto revoked mints. */
+  readonly #mintingTokens = new Map<string, { promise: Promise<string>; invalidated: boolean }>()
 
   constructor(config: RunnersConfig, request: typeof fetch = fetch, now: () => number = Date.now) {
     if (!/^\d+$/.test(String(config.appId))) throw new GitHubError('invalid appId')
@@ -650,6 +664,93 @@ export class RunnersApp {
     this.#groupMode = config.groupMode ?? 'per-repo'
     this.#now = now
     this.http = new AppTransport(config.appId, config.privateKey, config.webhookSecret, request)
+  }
+
+  /** Drops all cached and in-flight tokens for an installation (called immediately on installation deleted/suspend webhooks). */
+  invalidateInstallation(installationId: number): void {
+    const prefix = `${installationId}:`
+    for (const key of this.#tokens.keys()) {
+      if (key.startsWith(prefix)) this.#tokens.delete(key)
+    }
+    for (const [key, flight] of this.#mintingTokens) {
+      if (key.startsWith(prefix)) {
+        flight.invalidated = true
+        this.#mintingTokens.delete(key)
+      }
+    }
+  }
+
+  /** Drops the cached/in-flight single-repo actions:read token when a repository is removed or deleted. */
+  invalidateRepo(installationId: number, repoId: number): void {
+    const key = `${installationId}:actions:${repoId}`
+    this.#tokens.delete(key)
+    const flight = this.#mintingTokens.get(key)
+    if (flight) {
+      flight.invalidated = true
+      this.#mintingTokens.delete(key)
+    }
+  }
+
+  async #getCachedToken(key: string, installationId: number, permissions: Permissions, repositoryId?: number): Promise<{ token: string; cached: boolean }> {
+    const now = this.#now()
+    const hit = this.#tokens.get(key)
+    if (hit && hit.expiresAt > now) return { token: hit.token, cached: true }
+    if (hit) this.#tokens.delete(key)
+    let flight = this.#mintingTokens.get(key)
+    if (!flight) {
+      const created: { promise: Promise<string>; invalidated: boolean } = { promise: undefined as unknown as Promise<string>, invalidated: false }
+      const promise = (async () => {
+        const minted = await this.http.tokenWithExpiry(installationId, permissions, repositoryId)
+        const settledAt = this.#now()
+        const expiresAt = minted.expiresAt !== null
+          ? Math.min(settledAt + INSTALL_TOKEN_TTL_MS, minted.expiresAt - INSTALL_TOKEN_SAFETY_MS)
+          : settledAt + INSTALL_TOKEN_TTL_MS
+        if (!created.invalidated && expiresAt > settledAt) {
+          this.#tokens.delete(key)
+          while (this.#tokens.size >= MAX_TOKEN_CACHE_ENTRIES) {
+            const oldest = this.#tokens.keys().next().value
+            if (oldest === undefined) break
+            this.#tokens.delete(oldest)
+          }
+          this.#tokens.set(key, { token: minted.token, expiresAt })
+        }
+        return minted.token
+      })()
+      created.promise = promise
+      flight = created
+      this.#mintingTokens.set(key, created)
+      const done = () => {
+        if (this.#mintingTokens.get(key) === created) this.#mintingTokens.delete(key)
+      }
+      void promise.then(done, done)
+    }
+    return { token: await flight.promise, cached: false }
+  }
+
+  async #withCachedToken<T>(key: string, installationId: number, permissions: Permissions, repositoryId: number | undefined, work: (token: string) => Promise<T>): Promise<T> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let token: string | undefined
+      let cached = false
+      try {
+        ;({ token, cached } = await this.#getCachedToken(key, installationId, permissions, repositoryId))
+        return await work(token)
+      } catch (error) {
+        if (error instanceof GitHubError && error.status === 401) {
+          if (this.#tokens.get(key)?.token === token) this.#tokens.delete(key)
+          if (cached && attempt === 0) continue
+        }
+        if (error instanceof GitHubError && error.suspended) {
+          this.invalidateInstallation(installationId)
+          if (!(error instanceof RepoUnavailableError)) {
+            throw new RepoUnavailableError(error.message, error.status, true)
+          }
+        } else if (error instanceof RepoUnavailableError) {
+          if (token === undefined || this.#tokens.get(key)?.token === token) this.#tokens.delete(key)
+        }
+        throw error
+      }
+    }
+    throw new GitHubError('unreachable')
   }
 
   hearNames(listener: NameListener): void {
@@ -706,24 +807,36 @@ export class RunnersApp {
   }
 
   /** One Actions job as GitHub sees it; null when GitHub no longer has it. */
-  async job(target: RunnerTarget, jobId: number): Promise<{ status: string; conclusion: string | null; private?: true; runnerName?: string | null; runnerId?: number | null } | null> {
+  async job(target: RunnerTarget, jobId: number): Promise<{ status: string; conclusion: string | null; private?: true; runnerName?: string | null; runnerId?: number | null; startedAt?: number | null; completedAt?: number | null } | null> {
     if (!isId(jobId)) throw new GitHubError('invalid job id')
     assertTarget(target)
-    const access = await this.http.access(target.installationId, target.repoId, { actions: 'read' }, false)
-    let job: unknown
-    try {
-      job = await this.http.json(`${API}/repos/${access.fullName}/actions/jobs/${jobId}`, { auth: `Bearer ${access.token}` })
-    } catch (error) {
-      if (error instanceof GitHubError && error.status === 404) return null
-      throw error
-    }
-    if (!isObject(job) || !isText(job.status)) throw new GitHubError('invalid GitHub response')
-    const out: { status: string; conclusion: string | null; private?: true; runnerName?: string | null; runnerId?: number | null } = {
-      status: job.status, conclusion: isText(job.conclusion) ? job.conclusion : null };
-    if (access.private) out.private = true;
-    if (isText(job.runner_name)) out.runnerName = job.runner_name;
-    if (isId(job.runner_id)) out.runnerId = job.runner_id;
-    return out
+    return this.#withCachedToken(
+      `${target.installationId}:actions:${target.repoId}`,
+      target.installationId,
+      { actions: 'read' },
+      target.repoId,
+      async (token) => {
+        const live = await this.http.live(token, target.repoId, false)
+        let job: unknown
+        try {
+          job = await this.http.json(`${API}/repos/${live.fullName}/actions/jobs/${jobId}`, { auth: `Bearer ${token}` })
+        } catch (error) {
+          if (error instanceof GitHubError && error.status === 404) return null
+          throw error
+        }
+        if (!isObject(job) || !isText(job.status)) throw new GitHubError('invalid GitHub response')
+        const out: { status: string; conclusion: string | null; private?: true; runnerName?: string | null; runnerId?: number | null; startedAt?: number | null; completedAt?: number | null } = {
+          status: job.status, conclusion: isText(job.conclusion) ? job.conclusion : null };
+        if (live.private) out.private = true;
+        if (isText(job.runner_name)) out.runnerName = job.runner_name;
+        if (isId(job.runner_id)) out.runnerId = job.runner_id;
+        const startedAt = isText(job.started_at) ? Date.parse(job.started_at) : NaN;
+        const completedAt = isText(job.completed_at) ? Date.parse(job.completed_at) : NaN;
+        if (Number.isFinite(startedAt)) out.startedAt = startedAt;
+        if (Number.isFinite(completedAt)) out.completedAt = completedAt;
+        return out
+      },
+    )
   }
 
   /**
@@ -736,29 +849,33 @@ export class RunnersApp {
     const org = organization(target)
     const groupName = this.#groupMode === 'per-repo' ? repoRunnerGroup(target.repoId) : RUNNER_GROUP
     const key = this.#groupKey(org, groupName)
-    const token = await this.http.token(target.installationId, ORG_RUNNERS)
-    const auth = `Bearer ${token}`
-    let groupId = await this.http.unlessGone(this.#group(org, groupName, auth))
-    try {
-      await this.http.fetch(`${API}/orgs/${org}/actions/runner-groups/${groupId}/repositories/${target.repoId}`, { method: 'PUT', auth }, 204)
-    } catch (error) {
-      if (!(error instanceof GitHubError && error.status === 404)) throw error
-      // The group was deleted in the organization settings: forget it and make it again once.
-      if (this.#groups.get(key)?.id === groupId) this.#groups.delete(key)
-      groupId = await this.http.unlessGone(this.#group(org, groupName, auth))
-      // A second 404 here means the organization or the repository is gone, not the group: stop retrying.
-      await this.http.unlessGone(
-        this.http.fetch(`${API}/orgs/${org}/actions/runner-groups/${groupId}/repositories/${target.repoId}`, { method: 'PUT', auth }, 204),
+    return this.#withCachedToken(`${target.installationId}:org_runners`, target.installationId, ORG_RUNNERS, undefined, async (token) => {
+      const auth = `Bearer ${token}`
+      let groupId = await this.http.unlessGone(this.#group(org, groupName, auth))
+      try {
+        await this.http.fetch(`${API}/orgs/${org}/actions/runner-groups/${groupId}/repositories/${target.repoId}`, { method: 'PUT', auth }, 204)
+      } catch (error) {
+        if (error instanceof GitHubError && error.status === 422) {
+          throw new RepoUnavailableError(error.message, error.status, error.suspended)
+        }
+        if (!(error instanceof GitHubError && error.status === 404)) throw error
+        // The group was deleted in the organization settings: forget it and make it again once.
+        if (this.#groups.get(key)?.id === groupId) this.#groups.delete(key)
+        groupId = await this.http.unlessGone(this.#group(org, groupName, auth))
+        // A second 404 here means the organization or the repository is gone, not the group: stop retrying.
+        await this.http.unlessGone(
+          this.http.fetch(`${API}/orgs/${org}/actions/runner-groups/${groupId}/repositories/${target.repoId}`, { method: 'PUT', auth }, 204),
+        )
+      }
+      const made = await this.http.unlessGone(
+        this.http.json(
+          `${API}/orgs/${org}/actions/runners/generate-jitconfig`,
+          { method: 'POST', auth, body: { name, runner_group_id: groupId, labels: labelList, work_folder: '_work' } },
+          201,
+        ),
       )
-    }
-    const made = await this.http.unlessGone(
-      this.http.json(
-        `${API}/orgs/${org}/actions/runners/generate-jitconfig`,
-        { method: 'POST', auth, body: { name, runner_group_id: groupId, labels: labelList, work_folder: '_work' } },
-        201,
-      ),
-    )
-    return madeRunner(made)
+      return madeRunner(made)
+    })
   }
 
   #groupKey(org: string, groupName: string): string {
@@ -848,45 +965,47 @@ export class RunnersApp {
   /** Removes a repository from its OpenCI runner group (and legacy shared OpenCI group in per-repo mode). Never deletes the group itself so customer-added repositories or in-flight runners cannot be affected. Missing group or repository (404) counts as removed. */
   async removeRepoFromGroup(target: RunnerTarget): Promise<void> {
     const org = organization(target)
-    const token = await this.http.token(target.installationId, ORG_RUNNERS)
-    const auth = `Bearer ${token}`
-    const perRepoGroup = repoRunnerGroup(target.repoId)
-    const names = this.#groupMode === 'per-repo' ? [perRepoGroup, RUNNER_GROUP] : [RUNNER_GROUP]
-    let firstError: unknown
-    for (const groupName of names) {
-      const isPerRepo = this.#groupMode === 'per-repo' && groupName === perRepoGroup
-      try {
-        let groupId = this.#cachedGroupId(org, groupName)
-        if (groupId === undefined) {
-          const found = await this.#findGroup(org, groupName, auth)
-          if (!found) continue
-          if (!isId(found.id)) throw new GitHubError('invalid GitHub response')
-          groupId = found.id
-        }
+    return this.#withCachedToken(`${target.installationId}:org_runners`, target.installationId, ORG_RUNNERS, undefined, async (token) => {
+      const auth = `Bearer ${token}`
+      const perRepoGroup = repoRunnerGroup(target.repoId)
+      const names = this.#groupMode === 'per-repo' ? [perRepoGroup, RUNNER_GROUP] : [RUNNER_GROUP]
+      let firstError: unknown
+      for (const groupName of names) {
+        const isPerRepo = this.#groupMode === 'per-repo' && groupName === perRepoGroup
         try {
-          await this.http.fetch(`${API}/orgs/${org}/actions/runner-groups/${groupId}/repositories/${target.repoId}`, { method: 'DELETE', auth }, 204)
+          let groupId = this.#cachedGroupId(org, groupName)
+          if (groupId === undefined) {
+            const found = await this.#findGroup(org, groupName, auth)
+            if (!found) continue
+            if (!isId(found.id)) throw new GitHubError('invalid GitHub response')
+            groupId = found.id
+          }
+          try {
+            await this.http.fetch(`${API}/orgs/${org}/actions/runner-groups/${groupId}/repositories/${target.repoId}`, { method: 'DELETE', auth }, 204)
+          } catch (error) {
+            if (!(error instanceof GitHubError && error.status === 404)) throw error
+          }
         } catch (error) {
-          if (!(error instanceof GitHubError && error.status === 404)) throw error
+          firstError ??= error
+        } finally {
+          if (isPerRepo) this.#groups.delete(this.#groupKey(org, groupName))
         }
-      } catch (error) {
-        firstError ??= error
-      } finally {
-        if (isPerRepo) this.#groups.delete(this.#groupKey(org, groupName))
       }
-    }
-    if (firstError) throw firstError
+      if (firstError) throw firstError
+    })
   }
 
   /** Removes a runner that never took its job. Already gone (404) counts as removed. */
   async deleteRunner(target: RunnerTarget, runnerId: number): Promise<void> {
     if (!isId(runnerId)) throw new GitHubError('invalid runner id')
     const org = organization(target)
-    const token = await this.http.token(target.installationId, ORG_RUNNERS)
-    try {
-      await this.http.fetch(`${API}/orgs/${org}/actions/runners/${runnerId}`, { method: 'DELETE', auth: `Bearer ${token}` }, 204)
-    } catch (error) {
-      if (!(error instanceof GitHubError && error.status === 404)) throw error
-    }
+    await this.#withCachedToken(`${target.installationId}:org_runners`, target.installationId, ORG_RUNNERS, undefined, async (token) => {
+      try {
+        await this.http.fetch(`${API}/orgs/${org}/actions/runners/${runnerId}`, { method: 'DELETE', auth: `Bearer ${token}` }, 204)
+      } catch (error) {
+        if (!(error instanceof GitHubError && error.status === 404)) throw error
+      }
+    })
   }
 }
 
@@ -976,6 +1095,14 @@ export class RunnerApps {
 
   async isAdmin(target: RunnerTarget, accountId: number) {
     return this.#app(target).isAdmin(target, accountId)
+  }
+
+  invalidateInstallation(installationId: number, personal = false): void {
+    (personal ? this.personal : this.organizations)?.invalidateInstallation(installationId)
+  }
+
+  invalidateRepo(installationId: number, repoId: number, personal = false): void {
+    (personal ? this.personal : this.organizations)?.invalidateRepo(installationId, repoId)
   }
 }
 

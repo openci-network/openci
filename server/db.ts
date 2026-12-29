@@ -47,16 +47,19 @@ CREATE TABLE IF NOT EXISTS runs (
   source TEXT,
   gh_install INTEGER,
   gh_personal INTEGER NOT NULL DEFAULT 0,
-  command TEXT
+  is_private INTEGER NOT NULL DEFAULT 0,
+  command TEXT,
+  no_tests INTEGER NOT NULL DEFAULT 0,
+  coverage_json TEXT,
+  error_reason TEXT,
+  disk_shortage INTEGER NOT NULL DEFAULT 0,
+  meta_ready INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS runs_status_created ON runs(status, created_at);
 CREATE INDEX IF NOT EXISTS runs_repo_created ON runs(repo_id, created_at);
 CREATE INDEX IF NOT EXISTS runs_user_created ON runs(user_id, created_at);
 CREATE INDEX IF NOT EXISTS repos_enabled_by ON repos(enabled_by);
 CREATE INDEX IF NOT EXISTS runs_repo_sha ON runs(repo_id, sha);
--- dueChecks() predicate: check_stage differs from the stage implied by status. Partial index keeps settled history out.
-CREATE INDEX IF NOT EXISTS runs_checks_due ON runs(created_at, id)
-WHERE runs.check_stage IS NULL OR runs.check_stage <> CASE runs.status WHEN 'queued' THEN 'queued' WHEN 'running' THEN 'in_progress' WHEN 'passed' THEN 'success' WHEN 'failed' THEN 'failure' WHEN 'cancelled' THEN 'cancelled' ELSE 'neutral' END;
 -- dueChecks() retry branch (DUE_CHECKS_SQL UNION ALL right side): matching stage, tries > 0 and backoff elapsed.
 CREATE INDEX IF NOT EXISTS runs_checks_retry ON runs(check_tries, check_next_at, created_at, id) WHERE check_tries > 0;
 CREATE INDEX IF NOT EXISTS runs_log_retention ON runs(finished_at) WHERE log IS NOT NULL;
@@ -167,12 +170,54 @@ CREATE TABLE IF NOT EXISTS sponsor_orders (
   -- 공개로 확인하지 않고 보냈는지. 이런 작업은 러너가 디스크로 옮기지 않으므로 공간 부족을 청구하지 않는다(#536).
   not_public INTEGER NOT NULL DEFAULT 0,
   -- GitHub 가 이 러너에 다른 run 의 job 을 줬을 때, 초를 낼 러너 주인의 계정. NULL 이면 run 의 계정이 내고, 0 이면 그 계정이 삭제됐다.
-  payer INTEGER
+  payer INTEGER,
+  -- 컴퓨트 공급자 이름('sponsor', 'vps'), 지정 매물 이름, 풀 구분('restricted' | 'free').
+  -- 알 수 없는 Sponsor 행은 fail-closed 로 'restricted' 취급해 provider-a 직렬 부팅·저장소당 1대 계약을 보존한다.
+  provider TEXT NOT NULL DEFAULT 'sponsor',
+  listing TEXT,
+  pool TEXT NOT NULL DEFAULT 'restricted',
+  -- 주문 실행 백엔드: 'sponsor' (무료/기본) 또는 'vps' (유료 자체 KVM VPS 풀).
+  backend TEXT NOT NULL DEFAULT 'sponsor',
+  -- backend='vps' 일 때 배정된 VPS 노드 id 와 주문 시점 초당 단가(실행 중 플랜 변경과 무관하게 고정).
+  vps_node TEXT,
+  vps_rate_uusd_per_sec INTEGER
 );
 CREATE INDEX IF NOT EXISTS sponsor_active ON sponsor_orders(state, started_at);
+CREATE INDEX IF NOT EXISTS sponsor_orders_running ON sponsor_orders(state, finished_at) WHERE finished_at IS NULL;
 CREATE INDEX IF NOT EXISTS sponsor_recent ON sponsor_orders(public_until, started_at);
 CREATE INDEX IF NOT EXISTS sponsor_pending ON sponsor_orders(requested_at)
   WHERE requested_at IS NOT NULL AND finished_at IS NULL;
+CREATE TABLE IF NOT EXISTS account_plans (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  tier TEXT NOT NULL DEFAULT 'free' CHECK (tier IN ('free', 'paid')),
+  repo_concurrency INTEGER NOT NULL DEFAULT 1 CHECK (repo_concurrency >= 1 AND repo_concurrency <= 40),
+  max_timeout_sec INTEGER NOT NULL DEFAULT 10800 CHECK (max_timeout_sec >= 60 AND max_timeout_sec <= 86400),
+  daily_budget_uusd INTEGER CHECK (daily_budget_uusd IS NULL OR daily_budget_uusd >= 0),
+  rate_uusd_per_sec INTEGER NOT NULL DEFAULT 0 CHECK (rate_uusd_per_sec >= 0),
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vps_nodes (
+  id TEXT PRIMARY KEY,
+  url TEXT NOT NULL,
+  total_vcpu INTEGER NOT NULL CHECK (total_vcpu >= 1),
+  total_mem_gib INTEGER NOT NULL CHECK (total_mem_gib >= 2),
+  reserved_mem_gib REAL NOT NULL DEFAULT 2 CHECK (reserved_mem_gib >= 1.5),
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  swap_off INTEGER NOT NULL DEFAULT 0 CHECK (swap_off IN (0, 1)),
+  healthy INTEGER NOT NULL DEFAULT 1 CHECK (healthy IN (0, 1)),
+  last_heartbeat_at INTEGER,
+  last_error TEXT,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vps_boot_tokens (
+  token_hash TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL REFERENCES runs(id),
+  node_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS vps_boot_tokens_run ON vps_boot_tokens(run_id);
 CREATE INDEX IF NOT EXISTS sponsor_started ON sponsor_orders(started_at DESC, public_until);
 CREATE INDEX IF NOT EXISTS sponsor_ended ON sponsor_orders(started_at + seconds * 1000, started_at, finished_at)
   WHERE finished_at IS NOT NULL AND seconds IS NOT NULL AND seconds >= 0 AND started_at IS NOT NULL;
@@ -194,6 +239,8 @@ CREATE TABLE IF NOT EXISTS runner_installs (
   -- 비공개 저장소의 동의를 받기 전부터 있던 설치. 동의 없이 비공개 job 을 받는다(openci#680).
   private_ok INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS runner_installs_sender ON runner_installs(sender_id);
+CREATE INDEX IF NOT EXISTS runner_installs_org_lower ON runner_installs(lower(org));
 -- 제거(deleted)된 설치 번호. 설치 행이 없다는 것만으로는 삭제와 설치 생성 웹훅보다 먼저 도착한 queued 를 구분할 수 없어 삭제만 따로 기록한다.
 CREATE TABLE IF NOT EXISTS runner_install_deletions (
   id INTEGER PRIMARY KEY,
@@ -243,6 +290,14 @@ CREATE TABLE IF NOT EXISTS credit_contributions (
   at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS credit_contributions_user ON credit_contributions(user_id);
+-- 계정별 적립·사용 크레딧 구체화 표. 원장 행이 바뀌면 트리거가 dirty=1 로 표시하고 조회·정산 시 해당 계정만 O(1) 갱신한다.
+CREATE TABLE IF NOT EXISTS account_balances (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  earned INTEGER NOT NULL DEFAULT 0,
+  spent INTEGER NOT NULL DEFAULT 0,
+  dirty INTEGER NOT NULL DEFAULT 1
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS account_balances_dirty ON account_balances(user_id) WHERE dirty = 1;
 -- 환불 가드가 만드는 원장. 옛 스크립트가 작업 실행을 다른 작업의 사본으로 환불하지 못하게 막는다.
 CREATE TABLE IF NOT EXISTS credit_refunds (
   run_id TEXT PRIMARY KEY,
@@ -423,6 +478,8 @@ export function openDb(path: string): Database {
   db.run("PRAGMA journal_mode = WAL");
   db.run("PRAGMA synchronous = NORMAL");
   db.run("PRAGMA foreign_keys = ON");
+  db.run("PRAGMA temp_store = MEMORY");
+  if (path !== ":memory:") db.run("PRAGMA cache_size = -65536");
   db.run(SCHEMA);
   // 이전 스키마로 만들어진 DB에는 나중에 추가된 컬럼을 채운다. 새 DB는 SCHEMA에 이미 들어 있다.
   // 확인과 ALTER 사이에 다른 프로세스가 먼저 채울 수 있으므로 쓰기 잠금 안에서 다시 확인한다.
@@ -438,7 +495,14 @@ export function openDb(path: string): Database {
     if (!sponsorColumns.some((column) => column.name === "neutral_reason")) db.run("ALTER TABLE sponsor_orders ADD COLUMN neutral_reason TEXT");
     if (!sponsorColumns.some((column) => column.name === "close_reason")) db.run("ALTER TABLE sponsor_orders ADD COLUMN close_reason TEXT");
     if (!sponsorColumns.some((column) => column.name === "payer")) db.run("ALTER TABLE sponsor_orders ADD COLUMN payer INTEGER");
+    if (!sponsorColumns.some((column) => column.name === "provider")) db.run("ALTER TABLE sponsor_orders ADD COLUMN provider TEXT NOT NULL DEFAULT 'sponsor'");
+    if (!sponsorColumns.some((column) => column.name === "listing")) db.run("ALTER TABLE sponsor_orders ADD COLUMN listing TEXT");
+    if (!sponsorColumns.some((column) => column.name === "pool")) db.run("ALTER TABLE sponsor_orders ADD COLUMN pool TEXT NOT NULL DEFAULT 'restricted'");
     db.run("CREATE INDEX IF NOT EXISTS sponsor_payer ON sponsor_orders(payer) WHERE payer IS NOT NULL");
+    db.run("CREATE INDEX IF NOT EXISTS sponsor_orders_running ON sponsor_orders(state, finished_at) WHERE finished_at IS NULL");
+    db.run("DROP INDEX IF EXISTS sponsor_orders_provider_starting");
+    db.run(`CREATE INDEX IF NOT EXISTS sponsor_orders_restricted_starting ON sponsor_orders(requested_at)
+      WHERE requested_at IS NOT NULL AND finished_at IS NULL AND started_at IS NULL AND pool = 'restricted'`);
     // payer 를 모르는 이전 버전이 주문을 되돌리거나 계정을 지워도 옛 계정이 남지 않는다. 비면 run 의 계정이 낸다.
     // run 의 계정과 내는 계정이 다른 주문이 있으면 이전 버전은 둘 중 누구도 지울 수 없다. 빚을 틀린 계정에 남기기 때문이다. Store.deleteUser 는 먼저 정리하고 지운다.
     db.run(`CREATE TRIGGER IF NOT EXISTS sponsor_payer_released AFTER UPDATE OF requested_at ON sponsor_orders
@@ -453,11 +517,19 @@ export function openDb(path: string): Database {
     for (const name of ["bigger", "needs_bigger", "disk_billed", "not_public", "shortage"]) {
       if (!sponsorColumns.some((column) => column.name === name)) db.run(`ALTER TABLE sponsor_orders ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`);
     }
+    if (!sponsorColumns.some((column) => column.name === "backend")) db.run("ALTER TABLE sponsor_orders ADD COLUMN backend TEXT NOT NULL DEFAULT 'sponsor'");
+    if (!sponsorColumns.some((column) => column.name === "vps_node")) db.run("ALTER TABLE sponsor_orders ADD COLUMN vps_node TEXT");
+    if (!sponsorColumns.some((column) => column.name === "vps_rate_uusd_per_sec")) db.run("ALTER TABLE sponsor_orders ADD COLUMN vps_rate_uusd_per_sec INTEGER");
+    // #681이 먼저 배포된 DB에서 #682로 업그레이드할 때 기존 backend='vps' 주문이 sponsor/restricted로 오분류되지 않게 보정한다(Review #682).
+    db.run("UPDATE sponsor_orders SET provider = 'vps', pool = 'free' WHERE backend = 'vps' AND (provider = 'sponsor' OR pool = 'restricted')");
+    db.run("CREATE INDEX IF NOT EXISTS sponsor_backend_open ON sponsor_orders(backend, requested_at) WHERE requested_at IS NOT NULL AND finished_at IS NULL");
+    const vpsNodeColumns = db.query<{ name: string }, []>("PRAGMA table_info(vps_nodes)").all();
+    if (!vpsNodeColumns.some((column) => column.name === "healthy")) db.run("ALTER TABLE vps_nodes ADD COLUMN healthy INTEGER NOT NULL DEFAULT 1");
     db.run("CREATE INDEX IF NOT EXISTS sponsor_needs_bigger ON sponsor_orders(run_id) WHERE needs_bigger = 1");
     db.run("CREATE INDEX IF NOT EXISTS sponsor_shortage ON sponsor_orders(finished_at) WHERE shortage = 1");
     // runs-on 라벨(JIT) 실행: GitHub job 하나가 run 하나다. source 는 JIT 만 'jit' 이고 기존 run 은 NULL 이다.
     const runColumns = db.query<{ name: string }, []>("PRAGMA table_info(runs)").all();
-    for (const column of ["gh_job_id INTEGER", "runner_label TEXT", "source TEXT", "gh_install INTEGER", "command TEXT", "ref TEXT", "check_lease_until INTEGER NOT NULL DEFAULT 0", "gh_personal INTEGER NOT NULL DEFAULT 0"]) {
+    for (const column of ["gh_job_id INTEGER", "runner_label TEXT", "source TEXT", "gh_install INTEGER", "command TEXT", "ref TEXT", "check_lease_until INTEGER NOT NULL DEFAULT 0", "gh_personal INTEGER NOT NULL DEFAULT 0", "is_private INTEGER NOT NULL DEFAULT 0", "no_tests INTEGER NOT NULL DEFAULT 0", "coverage_json TEXT", "error_reason TEXT", "disk_shortage INTEGER NOT NULL DEFAULT 0", "meta_ready INTEGER NOT NULL DEFAULT 0"]) {
       if (!runColumns.some((existing) => existing.name === column.split(" ")[0])) db.run(`ALTER TABLE runs ADD COLUMN ${column}`);
     }
     const installColumns = db.query<{ name: string }, []>("PRAGMA table_info(runner_installs)").all();
@@ -467,6 +539,8 @@ export function openDb(path: string): Database {
       db.run("ALTER TABLE runner_installs ADD COLUMN private_ok INTEGER NOT NULL DEFAULT 0");
       db.run("UPDATE runner_installs SET private_ok = 1");
     }
+    db.run("CREATE INDEX IF NOT EXISTS runner_installs_sender ON runner_installs(sender_id)");
+    db.run("CREATE INDEX IF NOT EXISTS runner_installs_org_lower ON runner_installs(lower(org))");
     const planColumns = db.query<{ name: string }, []>("PRAGMA table_info(commit_plans)").all();
     if (!planColumns.some((column) => column.name === "run_id")) db.run("ALTER TABLE commit_plans ADD COLUMN run_id TEXT REFERENCES runs(id)");
     if (!planColumns.some((column) => column.name === "not_run")) db.run(`ALTER TABLE commit_plans ADD COLUMN not_run TEXT NOT NULL DEFAULT '{"named":[],"total":0,"tests":0}'`);
@@ -552,6 +626,68 @@ export function openDb(path: string): Database {
       BEGIN SELECT RAISE(ABORT, 'the GitHub id of an account never changes'); END`);
     db.run("CREATE UNIQUE INDEX IF NOT EXISTS runs_gh_job ON runs(gh_job_id) WHERE gh_job_id IS NOT NULL");
     db.run("CREATE INDEX IF NOT EXISTS runs_jit_queue ON runs(created_at) WHERE source = 'jit' AND status = 'queued'");
+    // dueChecks() 부분 인덱스: 커밋 체크 대상(source IS NULL OR source = 'plan')만 포함해 JIT 실행 이력이 매 웹훅 kick()을 느리게 하지 않게 한다.
+    const checksDueSql = db.query<{ sql: string | null }, []>("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'runs_checks_due'").get()?.sql;
+    if (checksDueSql && !checksDueSql.includes("source")) db.run("DROP INDEX runs_checks_due");
+    db.run(`CREATE INDEX IF NOT EXISTS runs_checks_due ON runs(created_at, id)
+      WHERE (runs.source IS NULL OR runs.source = 'plan')
+        AND (runs.check_stage IS NULL OR runs.check_stage <> CASE runs.status WHEN 'queued' THEN 'queued' WHEN 'running' THEN 'in_progress' WHEN 'passed' THEN 'success' WHEN 'failed' THEN 'failure' WHEN 'cancelled' THEN 'cancelled' ELSE 'neutral' END)`);
+    // 계정 잔액 구체화 트리거: 마이그레이션/테스트에서 DROP COLUMN 되는 선택 컬럼(tests_ran, disk_billed 등)은 참조하지 않는다.
+    db.run(`CREATE TRIGGER IF NOT EXISTS ab_users_ins AFTER INSERT ON users
+      BEGIN
+        INSERT OR IGNORE INTO account_balances(user_id, earned, spent, dirty) VALUES (NEW.id, 0, 0, 0);
+      END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS ab_contrib_ins AFTER INSERT ON credit_contributions
+      BEGIN
+        INSERT INTO account_balances(user_id, earned, spent, dirty) VALUES (NEW.user_id, NEW.seconds, 0, 1)
+        ON CONFLICT(user_id) DO UPDATE SET earned = earned + excluded.earned;
+      END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS ab_contrib_del AFTER DELETE ON credit_contributions
+      BEGIN
+        UPDATE account_balances SET earned = earned - OLD.seconds WHERE user_id = OLD.user_id;
+      END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS ab_contrib_upd AFTER UPDATE OF user_id, seconds ON credit_contributions
+      BEGIN
+        UPDATE account_balances SET earned = earned - OLD.seconds WHERE user_id = OLD.user_id;
+        INSERT INTO account_balances(user_id, earned, spent, dirty) VALUES (NEW.user_id, NEW.seconds, 0, 1)
+        ON CONFLICT(user_id) DO UPDATE SET earned = earned + excluded.earned;
+      END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS ab_sponsor_ins AFTER INSERT ON sponsor_orders
+      WHEN NEW.backend = 'sponsor' AND NEW.seconds IS NOT NULL AND NEW.seconds > 0
+      BEGIN
+        UPDATE account_balances SET dirty = 1
+        WHERE dirty = 0 AND user_id IN (NEW.payer, (SELECT user_id FROM runs WHERE id = NEW.run_id));
+      END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS ab_sponsor_del AFTER DELETE ON sponsor_orders
+      WHEN OLD.backend = 'sponsor' AND OLD.seconds IS NOT NULL AND OLD.seconds > 0
+      BEGIN
+        UPDATE account_balances SET dirty = 1
+        WHERE dirty = 0 AND user_id IN (OLD.payer, (SELECT user_id FROM runs WHERE id = OLD.run_id));
+      END`);
+    // 기존 DB 에 구버전 ab_sponsor_upd 트리거가 있으면 최신 정의로 교체한다.
+    const abSponsorUpdSql = db.query<{ sql: string | null }, []>("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'ab_sponsor_upd'").get()?.sql;
+    if (abSponsorUpdSql && (!abSponsorUpdSql.includes("dirty = 0") || abSponsorUpdSql.includes("public_until") || !abSponsorUpdSql.includes("backend"))) db.run("DROP TRIGGER ab_sponsor_upd");
+    db.run(`CREATE TRIGGER IF NOT EXISTS ab_sponsor_upd AFTER UPDATE ON sponsor_orders
+      WHEN (OLD.backend = 'sponsor' OR NEW.backend = 'sponsor')
+        AND (COALESCE(OLD.seconds, 0) > 0 OR COALESCE(NEW.seconds, 0) > 0)
+      BEGIN
+        UPDATE account_balances SET dirty = 1
+        WHERE dirty = 0 AND user_id IN (
+          OLD.payer, NEW.payer,
+          (SELECT user_id FROM runs WHERE id = OLD.run_id),
+          (SELECT user_id FROM runs WHERE id = NEW.run_id)
+        );
+      END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS ab_runs_upd AFTER UPDATE OF status, user_id ON runs
+      WHEN (OLD.status IS NOT NEW.status OR OLD.user_id IS NOT NEW.user_id)
+        AND EXISTS (SELECT 1 FROM sponsor_orders WHERE run_id = NEW.id AND seconds > 0)
+      BEGIN
+        UPDATE account_balances SET dirty = 1
+        WHERE dirty = 0 AND user_id IN (OLD.user_id, NEW.user_id, (SELECT payer FROM sponsor_orders WHERE run_id = NEW.id));
+      END`);
+    // 기존 사용자 중 account_balances 행이 없거나 비어 있으면 부팅 시 1회 채운다.
+    db.run(`INSERT OR IGNORE INTO account_balances(user_id, earned, spent, dirty)
+      SELECT id, 0, 0, 1 FROM users`);
   }).immediate();
   // 종료된 run 이 남긴 예전 run_prs 행 정리(트리거 도입 전 데이터 포함). 활성 run 의 공유 행만 유지한다.
   db.run("DELETE FROM run_prs WHERE run_id NOT IN (SELECT id FROM runs WHERE status IN ('queued', 'running'))");

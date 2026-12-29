@@ -16,6 +16,7 @@ import { CONSENT_NOTE, JIT_TIMEOUT_SEC, jobLabels, MACHINE_LATE_NOTE, runnerName
 import { JitLedger, JitPump, UNPICKED_RUNNING_MS, UNSTARTED_JIT_MS } from "./jit-pump";
 import { CHARGE_HORIZON_MS, CHARGE_RETRY_MS } from "./sponsor-charge";
 import { JitStore } from "./jit";
+import { SponsorProvider, MultiProviderRouter, VPS_CAPABILITIES, type ComputeProvider } from "./provider";
 import { Store } from "./store";
 import type { GitHubApi } from "./types";
 
@@ -73,8 +74,13 @@ const installEvent = (action: string, o: { id?: number; org?: string; type?: str
   action, installation: { id: o.id ?? 77, account: { id: 9, login: o.org ?? "Example", type: o.type ?? "Organization" } }, sender: { id: o.sender ?? INSTALLER, login: "installer" },
 });
 
-function fixture(opts: { linked?: boolean; installed?: boolean; checkRuns?: true } = {}) {
-  const config = { ...settings, checkRuns: opts.checkRuns };
+function fixture(opts: { linked?: boolean; installed?: boolean; checkRuns?: true; jitAccountConcurrency?: number; userConcurrency?: ReadonlyMap<number, number>; maxStartsPerTick?: number; startsPer10Min?: number; runningPollMs?: number; router?: MultiProviderRouter } = {}) {
+  const config = {
+    ...settings,
+    checkRuns: opts.checkRuns,
+    ...(opts.jitAccountConcurrency !== undefined ? { jitAccountConcurrency: opts.jitAccountConcurrency } : {}),
+    ...(opts.userConcurrency !== undefined ? { userConcurrency: opts.userConcurrency } : {}),
+  };
   const db = openDb(":memory:");
   dbs.push(db);
   let time = 1_800_000_000_000;
@@ -100,7 +106,7 @@ function fixture(opts: { linked?: boolean; installed?: boolean; checkRuns?: true
   const logs: string[] = [];
   const state = {
     paused: false, jobs: new Map<number, { status: string; conclusion: string | null; private?: true; runnerName?: string | null; runnerId?: number | null } | null>(), jobError: null as Error | null, jobErrors: new Map<number, Error>(),
-    rate: 2 as number | null, machines: 1, smallMachines: 0, refuse: new Set<string>(), targets: [] as RunnerTarget[], startError: null as Error | null, deleteError: null as Error | null, jitError: null as Error | null, stopError: null as Error | null, job: null as RunnerJob | null, startJob: null as RunnerJob | null, listed: [] as RunnerJob[], starts: [] as { jitconfig: string; ref: string; maxSeconds: number; listing: string; maxRate: number; minVcpu: number; minMemoryGiB: number }[],
+    rate: 2 as number | null, machines: 1, smallMachines: 0, freeMachines: 0, machineProvider: "provider-a" as string | null, refuse: new Set<string>(), targets: [] as RunnerTarget[], startError: null as Error | null, deleteError: null as Error | null, jitError: null as Error | null, stopError: null as Error | null, job: null as RunnerJob | null, startJob: null as RunnerJob | null, listed: [] as RunnerJob[], starts: [] as { jitconfig: string; ref: string; maxSeconds: number; listing: string; maxRate: number; minVcpu: number; minMemoryGiB: number }[],
     jitGate: null as null | (() => Promise<void>), jobGate: null as null | (() => Promise<void>), rateGate: null as null | (() => Promise<void>), startGate: null as null | (() => Promise<void>), runnerJobGate: null as null | (() => Promise<void>),
     marketError: null as Error | null, admins: new Set([INSTALLER]),
     jitLabels: [] as (string | readonly string[])[],
@@ -112,6 +118,10 @@ function fixture(opts: { linked?: boolean; installed?: boolean; checkRuns?: true
   const partners: ConstructorParameters<typeof JitPump>[1] = {
     stopped: () => state.paused,
     log: (message) => logs.push(message),
+    ...(opts.maxStartsPerTick !== undefined ? { maxStartsPerTick: opts.maxStartsPerTick } : {}),
+    ...(opts.startsPer10Min !== undefined ? { startsPer10Min: opts.startsPer10Min } : {}),
+    ...(opts.runningPollMs !== undefined ? { runningPollMs: opts.runningPollMs } : {}),
+    ...(opts.router !== undefined ? { router: opts.router } : {}),
     github: {
       job: async (target, id) => {
         state.targets.push(target);
@@ -138,15 +148,19 @@ function fixture(opts: { linked?: boolean; installed?: boolean; checkRuns?: true
     buyer: {
       policy,
       market: marketStub(undefined, () => state.marketError),
-      // One listing per machine: `smallMachines` with 2 vCPUs, then `machines` with 4. An open order holds the listing its start named.
+      // One listing per machine: `smallMachines` with 2 vCPUs, `machines` with 4 (in `machineProvider`, default restricted "provider-a"), plus `freeMachines` in free VPS pool ("provider-b").
       lockedRooms: async () => {
         if (state.rateGate) await state.rateGate();
         const { rate } = state;
         if (rate === null) return () => ({ kind: "busy" });
-        const listings = [...Array.from({ length: state.smallMachines }, (_, n) => ({ slug: `small-${n}`, vcpu: 2 })), ...Array.from({ length: state.machines }, (_, n) => ({ slug: `big-${n}`, vcpu: 4 }))];
+        const listings = [
+          ...Array.from({ length: state.smallMachines }, (_, n) => ({ slug: `small-${n}`, vcpu: 2, provider: state.machineProvider })),
+          ...Array.from({ length: state.machines }, (_, n) => ({ slug: `big-${n}`, vcpu: 4, provider: state.machineProvider })),
+          ...Array.from({ length: state.freeMachines }, (_, n) => ({ slug: `vps-${n}`, vcpu: 4, provider: "provider-b" as string | null })),
+        ];
         const open = db.query<{ ref: string }, []>("SELECT COALESCE(ref_run, run_id) ref FROM sponsor_orders WHERE requested_at IS NOT NULL AND finished_at IS NULL").all();
         const held = new Set(open.map(({ ref }) => state.starts.findLast((start) => start.ref === ref)?.listing));
-        return lockedRooms(listings.map(({ slug, vcpu }) => ({ slug, vcpu, memory_gib: vcpu * 2, tier: "locked", status: "online", takes_job: true, free: held.has(slug) ? 0 : 1, rate_uusd_per_sec: rate })), policy.hourly);
+        return lockedRooms(listings.map(({ slug, vcpu, provider }) => ({ slug, provider, vcpu, memory_gib: vcpu * 2, tier: "locked", status: "online", takes_job: true, free: held.has(slug) ? 0 : 1, rate_uusd_per_sec: rate })), policy.hourly);
       },
       startRunnerJob: async (input) => {
         calls.push(`start:${input.ref}:${input.maxSeconds}`);
@@ -845,76 +859,106 @@ test("a queued webhook that arrives before the installation is recorded still ru
   expect(f.state.starts.map((s) => s.ref)).toEqual([runId]);
 });
 
-test("one repository uses at most one machine at a time while other repositories spawn their own machines", async () => {
+test("free account uses at most two concurrent machines on the free VPS pool while restricted pool keeps 1-per-repo and 1-at-a-time serial boot", async () => {
+  // Part 1: Free VPS pool ("provider-b") allows 2 concurrent jobs for a free account (even in the same repo) in parallel.
   const f = fixture();
-  f.state.machines = 3;
-  // Same repo (22) queues 5 jobs: only 1 machine starts, the other 4 stay queued (not capacityLimited, no GitHub API calls).
+  f.state.machines = 0;
+  f.state.freeMachines = 4;
   const sameRepo: Awaited<ReturnType<typeof f.queue>>[] = [];
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 4; i++) {
     sameRepo.push(await f.queue({ repoId: 22, name: "Example/kit", jobId: 1000 + i, sha: String(i).padStart(40, "0") }));
     f.advance(1);
   }
+  const sameUserOtherRepo = await f.queue({ repoId: 23, name: "Example/r23", jobId: 1050, sha: "9".repeat(40) });
   await f.pump.tick();
-  expect(f.state.starts.map((start) => start.ref)).toEqual([sameRepo[0]!.runId]);
-  expect(decorateRuns(f.db, [f.store.get(sameRepo[1]!.runId, f.user)!], f.now())[0]!.capacityLimited).toBeUndefined();
+  expect(f.state.starts.map((start) => start.ref)).toEqual([sameRepo[0]!.runId, sameRepo[1]!.runId]);
+  expect(decorateRuns(f.db, [f.store.get(sameRepo[2]!.runId, f.user)!], f.now())[0]!.capacityLimited).toBeUndefined();
+  expect(decorateRuns(f.db, [f.store.get(sameUserOtherRepo.runId, f.user)!], f.now())[0]!.capacityLimited).toBeUndefined();
   const askedBefore = f.calls.length;
   await f.pump.tick();
-  expect(f.calls.slice(askedBefore)).not.toContain(`job:${sameRepo[1]!.jobId}`);
+  expect(f.calls.slice(askedBefore)).not.toContain(`job:${sameRepo[2]!.jobId}`);
+  expect(f.calls.slice(askedBefore)).not.toContain(`job:${sameUserOtherRepo.jobId}`);
 
-  // Other repos (23, 24, 25) spawn separate machines immediately up to free capacity; repo 25 waits as capacityLimited.
-  const r23 = await f.queue({ repoId: 23, name: "Example/r23", jobId: 1100, sha: "1".repeat(40) });
+  // Second free account starts 2 machines independently; 3rd account hits cluster capacity (4/4 VPS used).
+  const user2 = f.store.upsertUser("user2@local.test", 5002);
+  f.db.run("INSERT INTO runner_installs(id, org, sender_id, created_at) VALUES (78, 'Org2', 5002, 1)");
+  const u2a = await f.queue({ install: 78, owner: "Org2", repoId: 24, name: "Org2/r24", jobId: 1100, sha: "1".repeat(40) });
   f.advance(1);
-  const r24 = await f.queue({ repoId: 24, name: "Example/r24", jobId: 1101, sha: "2".repeat(40) });
+  const u2b = await f.queue({ install: 78, owner: "Org2", repoId: 25, name: "Org2/r25", jobId: 1101, sha: "2".repeat(40) });
   f.advance(1);
-  const r25 = await f.queue({ repoId: 25, name: "Example/r25", jobId: 1102, sha: "3".repeat(40) });
+  const u2c = await f.queue({ install: 78, owner: "Org2", repoId: 26, name: "Org2/r26", jobId: 1102, sha: "3".repeat(40) });
+  const user3 = f.store.upsertUser("user3@local.test", 5003);
+  f.db.run("INSERT INTO runner_installs(id, org, sender_id, created_at) VALUES (79, 'Org3', 5003, 1)");
+  const u3a = await f.queue({ install: 79, owner: "Org3", repoId: 27, name: "Org3/r27", jobId: 1103, sha: "4".repeat(40) });
   await f.pump.tick();
-  expect(f.state.starts.map((start) => start.ref)).toEqual([sameRepo[0]!.runId, r23.runId, r24.runId]);
-  expect(decorateRuns(f.db, [f.store.get(r25.runId, f.user)!], f.now())[0]).toMatchObject({ status: "queued", capacityLimited: true });
-  // Repo 22's repo-blocked job is still NOT falsely marked capacityLimited when other repos hit capacity.
-  expect(decorateRuns(f.db, [f.store.get(sameRepo[1]!.runId, f.user)!], f.now())[0]!.capacityLimited).toBeUndefined();
+  expect(f.state.starts.map((start) => start.ref)).toEqual([sameRepo[0]!.runId, sameRepo[1]!.runId, u2a.runId, u2b.runId]);
+  expect(decorateRuns(f.db, [f.store.get(u3a.runId, user3)!], f.now())[0]).toMatchObject({ status: "queued", capacityLimited: true });
+  expect(decorateRuns(f.db, [f.store.get(sameRepo[2]!.runId, f.user)!], f.now())[0]!.capacityLimited).toBeUndefined();
+  expect(decorateRuns(f.db, [f.store.get(u2c.runId, user2)!], f.now())[0]!.capacityLimited).toBeUndefined();
 
-  // Freeing a 4th machine immediately starts repo 25 (while repo 22 still has its 1st machine open).
-  f.state.machines = 4;
+  // Freeing a 5th VPS immediately starts user3's job.
+  f.state.freeMachines = 5;
   await f.pump.tick();
-  expect(f.state.starts.map((start) => start.ref)).toEqual([sameRepo[0]!.runId, r23.runId, r24.runId, r25.runId]);
+  expect(f.state.starts.map((start) => start.ref)).toEqual([sameRepo[0]!.runId, sameRepo[1]!.runId, u2a.runId, u2b.runId, u3a.runId]);
 
-  // Once repo 22's 1st machine finishes and settles, repo 22's 2nd queued job starts on the next tick (and 3rd waits).
+  // Once f.user's 1st machine finishes and settles, f.user's 3rd queued job starts on the next tick.
   await f.running(sameRepo[0]!.jobId, sameRepo[0]!.runId);
   await f.finished(sameRepo[0]!.jobId, sameRepo[0]!.runId, "success");
   const firstOrderId = f.order(sameRepo[0]!.runId)!.order_id!;
   f.partners.buyer.runnerJob = async (id) => (id === firstOrderId
     ? f.rj({ id, ref: sameRepo[0]!.runId, status: "done", end: f.now(), seconds: 10, charged: 20 })
     : f.rj({ id, status: "running", start: f.now() }));
-  f.state.machines = 5;
+  f.state.freeMachines = 6;
   await f.pump.tick();
-  expect(f.state.starts.map((start) => start.ref)).toEqual([sameRepo[0]!.runId, r23.runId, r24.runId, r25.runId, sameRepo[1]!.runId]);
+  expect(f.state.starts.map((start) => start.ref)).toEqual([sameRepo[0]!.runId, sameRepo[1]!.runId, u2a.runId, u2b.runId, u3a.runId, sameRepo[2]!.runId]);
+
+  // Part 2: Restricted-only pool ("provider-a") enforces at most 1 machine per repo AND serial 1-at-a-time boot while starting.
+  const fr = fixture();
+  fr.state.machines = 3;
+  const r22a = await fr.queue({ repoId: 22, name: "Example/kit", jobId: 2000, sha: "a".repeat(40) });
+  const r22b = await fr.queue({ repoId: 22, name: "Example/kit", jobId: 2001, sha: "b".repeat(40) });
+  const r23a = await fr.queue({ repoId: 23, name: "Example/r23", jobId: 2002, sha: "c".repeat(40) });
+  fr.state.startJob = fr.rj({ id: "rj_booting00000001", ref: r22a.runId, status: "starting", start: null });
+  await fr.pump.tick();
+  expect(fr.state.starts.map((s) => s.ref)).toEqual([r22a.runId]);
+  expect(decorateRuns(fr.db, [fr.store.get(r22b.runId, fr.user)!], fr.now())[0]!.capacityLimited).toBeUndefined();
+  // Once r22a finishes booting (running), r22b stays repo-blocked on provider-a while r23a takes the 2nd provider-a machine.
+  fr.state.job = fr.rj({ id: "rj_booting00000001", ref: r22a.runId, status: "running", start: fr.now() });
+  await fr.pump.tick();
+  expect(fr.state.starts.map((s) => s.ref)).toEqual([r22a.runId, r23a.runId]);
+  await fr.pump.tick();
+  expect(fr.state.starts.map((s) => s.ref)).toEqual([r22a.runId, r23a.runId]);
+  expect(decorateRuns(fr.db, [fr.store.get(r22b.runId, fr.user)!], fr.now())[0]!.capacityLimited).toBeUndefined();
 });
 
-test("repo-queued jobs do not hold back other repositories' size tiers, keep stale capacityLimited flags, or trigger false stopped-line reports", async () => {
+test("repo-queued and account-queued jobs do not hold back other repositories' size tiers, keep stale capacityLimited flags, or trigger false stopped-line reports", async () => {
   const f = fixture();
   f.state.machines = 1;
-  f.state.smallMachines = 1;
-  // Repo 22 starts a 2vcpu job on small-0, then queues a 2nd 2vcpu job (r22b) behind it.
-  // Repo 25 triggers a 409 refusal on openci-2vcpu so openci-2vcpu enters restingUntil (and thus `full` in startNext),
-  // then repo 25's job is cancelled so ONLY repo 22's repo-blocked r22b remains queued on openci-2vcpu with created_at <= r23big.
-  // hasWaitingAhead MUST ignore repo-blocked r22b so repo 23's 4vcpu job starts immediately on big-0.
+  f.state.smallMachines = 2;
+  // Restricted-only: Repo 22 starts a 2vcpu job on provider-a small-0, then queues a 2nd 2vcpu job (r22b) behind it.
+  // Another repo triggers a 409 refusal on openci-2vcpu so openci-2vcpu rests, then is cancelled so ONLY repo 22's
+  // repo-blocked r22b remains queued on openci-2vcpu. hasWaitingAhead MUST ignore r22b so repo 23's 4vcpu job starts immediately.
   const r22a = await f.queue({ repoId: 22, name: "Example/r22", labels: ["openci-2vcpu"], jobId: 1200 });
   await f.pump.tick();
   await f.queue({ repoId: 22, name: "Example/r22", labels: ["openci-2vcpu"], jobId: 1201, sha: "b".repeat(40) });
   f.advance(1);
-  const r25 = await f.queue({ repoId: 25, name: "Example/r25", labels: ["openci-2vcpu"], jobId: 1202, sha: "d".repeat(40) });
+  f.store.upsertUser("user2@local.test", 5002);
+  f.db.run("INSERT INTO runner_installs(id, org, sender_id, created_at) VALUES (78, 'Org2', 5002, 1)");
+  const r25 = await f.queue({ install: 78, owner: "Org2", repoId: 25, name: "Org2/r25", labels: ["openci-2vcpu"], jobId: 1203, sha: "d".repeat(40) });
   f.state.refuse = new Set([r25.runId]);
   await f.pump.tick();
   f.state.refuse.clear();
-  await f.hook(workflowJob("completed", { repoId: 25, name: "Example/r25", jobId: 1202, conclusion: "cancelled" }));
+  await f.hook(workflowJob("completed", { install: 78, owner: "Org2", repoId: 25, name: "Org2/r25", jobId: 1203, conclusion: "cancelled" }));
   f.advance(1);
-  const r23big = await f.queue({ repoId: 23, name: "Example/r23", labels: ["openci-4vcpu"], jobId: 1203, sha: "c".repeat(40) });
+  f.store.upsertUser("user3@local.test", 5003);
+  f.db.run("INSERT INTO runner_installs(id, org, sender_id, created_at) VALUES (79, 'Org3', 5003, 1)");
+  const r23big = await f.queue({ install: 79, owner: "Org3", repoId: 23, name: "Org3/r23", labels: ["openci-4vcpu"], jobId: 1204, sha: "c".repeat(40) });
   await f.pump.tick();
   expect(f.state.starts.map((s) => s.ref)).toContain(r22a.runId);
   expect(f.state.starts.map((s) => s.ref)).toContain(r23big.runId);
 
-  // Stale capacityLimited / startsLimited flags from an earlier busy/limit tick are cleared for queued siblings once
-  // their repo's first job reserves a machine, and wait(WAITS.limit) never marks already repo-blocked siblings.
+  // Stale capacityLimited / startsLimited flags are cleared for repo-blocked siblings on restricted pool,
+  // and wait(WAITS.limit, null, undefined, true) never marks repo-blocked siblings.
   const fCap = fixture();
   fCap.state.machines = 0;
   const c1 = await fCap.queue({ repoId: 60, name: "Example/r60", jobId: 1250 });
@@ -927,36 +971,41 @@ test("repo-queued jobs do not hold back other repositories' size tiers, keep sta
   await fCap.pump.tick();
   expect(fCap.state.starts.map((s) => s.ref)).toEqual([c1.runId]);
   expect(decorateRuns(fCap.db, [fCap.store.get(c2.runId, fCap.user)!], fCap.now())[0]!.capacityLimited).toBeUndefined();
-  // Even if a global spend limit later fires, c2 (repo-blocked behind c1) is NOT marked startsLimited.
-  fCap.ledger.wait(WAITS.limit);
+  fCap.ledger.wait(WAITS.limit, null, undefined, true);
   expect(decorateRuns(fCap.db, [fCap.store.get(c2.runId, fCap.user)!], fCap.now())[0]!.startsLimited).toBeUndefined();
 
-  // Repo 24's machine is stuck starting while repo 22's machine is healthy running: repo 22's queued job must NOT be
-  // counted as blocked by repo 24's stuck starting order.
+  // Restricted pool: repo 24 is stuck starting while repo 22 is healthy running: repo 22's queued sibling must NOT trigger false label line stopped.
   const f2 = fixture();
   f2.state.machines = 2;
-  const healthy = await f2.queue({ repoId: 22, name: "Example/r22", jobId: 1300 });
+  const h1 = await f2.queue({ repoId: 22, name: "Example/r22", jobId: 1300 });
   await f2.pump.tick();
   await f2.queue({ repoId: 22, name: "Example/r22", jobId: 1301, sha: "b".repeat(40) });
-  const stuck = await f2.queue({ repoId: 24, name: "Example/r24", jobId: 1302, sha: "c".repeat(40) });
+  const stuck = await f2.queue({ repoId: 24, name: "Example/r24", jobId: 1303, sha: "c".repeat(40) });
   f2.state.startJob = f2.rj({ id: "rj_stuck00000000001", ref: stuck.runId, status: "starting", start: null });
   await f2.pump.tick();
   f2.advance(6 * 60_000);
   await f2.pump.tick();
   expect(f2.logs.filter((line) => line.startsWith("label line stopped:"))).toEqual([]);
-  expect(healthy.runId).not.toBe(stuck.runId);
+  expect(h1.runId).not.toBe(stuck.runId);
 
-  // Concurrent reserve() calls for two queued jobs of the same repo allow only one reservation inside BEGIN IMMEDIATE.
+  // Inside BEGIN IMMEDIATE: restricted pool allows at most 1 per repo and 1 starting globally, while free pool allows a 2nd job for the account (capped at 2).
   const f3 = fixture();
-  f3.state.machines = 2;
+  f3.state.machines = 3;
   const s1 = await f3.queue({ repoId: 50, name: "Example/r50", jobId: 1400 });
   const s2 = await f3.queue({ repoId: 50, name: "Example/r50", jobId: 1401, sha: "b".repeat(40) });
+  const s3 = await f3.queue({ repoId: 51, name: "Example/r51", jobId: 1402, sha: "c".repeat(40) });
   const t1 = f3.ledger.next()!;
   expect(t1.id).toBe(s1.runId);
-  expect(f3.ledger.reserve(t1, f3.policy, 2)).not.toBeNull();
-  // Even if the first machine has already started (so machineStarting() is false), the 2nd job of repo 50 cannot reserve.
+  expect(f3.ledger.reserve(t1, f3.policy, 2, { listing: "big-0", pool: "restricted" })).not.toBeNull();
+  // While s1 is still starting on restricted, even repo 51 cannot reserve on restricted (global provider-a serial boot lock).
+  expect(f3.ledger.reserve({ ...t1, id: s3.runId, repo_id: 51, repo: "Example/r51", gh_job_id: s3.jobId }, f3.policy, 2, { listing: "big-1", pool: "restricted" })).toBeNull();
+  // Once s1 finishes booting, repo 50 STILL cannot reserve a 2nd restricted machine (1-per-repo on provider-a)...
   f3.db.run("UPDATE sponsor_orders SET started_at = ? WHERE run_id = ?", [f3.now(), s1.runId]);
-  expect(f3.ledger.reserve({ ...t1, id: s2.runId, gh_job_id: s2.jobId }, f3.policy, 2)).toBeNull();
+  expect(f3.ledger.reserve({ ...t1, id: s2.runId, repo_id: 50, repo: "Example/r50", gh_job_id: s2.jobId }, f3.policy, 2, { listing: "big-1", pool: "restricted" })).toBeNull();
+  // ...but repo 50 CAN overflow its 2nd job onto the free VPS pool (reaching free account cap of 2)!
+  expect(f3.ledger.reserve({ ...t1, id: s2.runId, repo_id: 50, repo: "Example/r50", gh_job_id: s2.jobId }, f3.policy, 2, { listing: "vps-0", pool: "free" })).not.toBeNull();
+  // And the 3rd job of the same free account is blocked even on the free pool (account cap = 2).
+  expect(f3.ledger.reserve({ ...t1, id: s3.runId, repo_id: 51, repo: "Example/r51", gh_job_id: s3.jobId }, f3.policy, 2, { listing: "vps-1", pool: "free" })).toBeNull();
 });
 
 test("a queued webhook after the app is removed creates no run and does not take a repository slot", async () => {
@@ -1885,9 +1934,20 @@ test("an order whose machine does not come up is reported once when label jobs h
   expect(f.state.starts).toEqual([]);
 });
 
-test("no more than 30 starts are asked of sponsor in ten minutes, refused ones and those before a restart included", async () => {
-  const f = fixture();
-  f.state.machines = 99;
+test("sponsor starts are unlimited by default, and an optional startsPer10Min cap enforces the 10-minute rolling window including refused attempts and restarts", async () => {
+  // Default (unlimited): 40 free-pool jobs start across ticks without hitting a 30/10m client cap.
+  const unlimited = fixture({ jitAccountConcurrency: 50, maxStartsPerTick: 20 });
+  unlimited.state.machines = 0;
+  unlimited.state.freeMachines = 99;
+  for (let i = 0; i < 40; i++) await unlimited.queue({ repoId: 100 + i, name: `Example/u${i}`, sha: String(i).padStart(40, "0") });
+  await unlimited.pump.tick();
+  await unlimited.pump.tick();
+  expect(new Set(unlimited.state.starts.map((start) => start.ref)).size).toBe(40);
+
+  // Explicit client brake (e.g. OPENCI_SPONSOR_STARTS_PER_10M=30): counts refused ones and persists across restart.
+  const f = fixture({ jitAccountConcurrency: 50, startsPer10Min: 30 });
+  f.state.machines = 0;
+  f.state.freeMachines = 99;
   const jobs: { runId: string }[] = [];
   for (let i = 0; i < 40; i++) jobs.push(await f.queue({ repoId: 100 + i, name: `Example/r${i}`, sha: String(i).padStart(40, "0") }));
   const pickUp = async () => { for (const start of f.state.starts) await f.running(f.run(start.ref).gh_job_id!, start.ref); };
@@ -1909,51 +1969,102 @@ test("no more than 30 starts are asked of sponsor in ten minutes, refused ones a
   expect(new Set(f.state.starts.map((start) => start.ref)).size).toBe(40);
 });
 
-test("ten jobs across distinct repositories and three servers at once: no machine is started before the last one is known to run", async () => {
-  const f = fixture();
-  f.state.machines = 10;
-  const jobs = [];
-  for (let i = 0; i < 10; i++) jobs.push(await f.queue({ repoId: 100 + i, name: `Example/r${i}`, sha: String(i).padStart(40, "0") }));
-  const calls: { from: number; to: number }[] = [];
-  let clock = 0;
-  f.state.startGate = async () => {
-    const call = { from: ++clock, to: Infinity };
-    calls.push(call);
+test("ten jobs across distinct repositories and three servers at once: restricted pool boots strictly one at a time while free VPS pool boots in parallel", async () => {
+  // Restricted pool (provider-a): strictly serial across 3 servers (no overlapping starts — prevents abuse_lockstep).
+  const fr = fixture({ jitAccountConcurrency: 20 });
+  fr.state.machines = 10;
+  const rJobs = [];
+  for (let i = 0; i < 10; i++) rJobs.push(await fr.queue({ repoId: 100 + i, name: `Example/r${i}`, sha: String(i).padStart(40, "0") }));
+  const rCalls: { from: number; to: number }[] = [];
+  let rClock = 0;
+  fr.state.startGate = async () => {
+    const call = { from: ++rClock, to: Infinity };
+    rCalls.push(call);
     await Bun.sleep(1);
-    call.to = ++clock;
+    call.to = ++rClock;
   };
-  const pumps = [f.pump, new JitPump(f.ledger, f.partners, f.now), new JitPump(f.ledger, f.partners, f.now)];
-  while (f.state.starts.length < 10) await Promise.all(pumps.map((pump) => pump.tick()));
-  expect(new Set(f.state.starts.map((start) => start.ref))).toEqual(new Set(jobs.map((job) => job.runId)));
-  expect(calls).toHaveLength(10);
-  expect(calls.slice(1).filter((call, i) => call.from < calls[i]!.to)).toEqual([]);
+  const rPumps = [fr.pump, new JitPump(fr.ledger, fr.partners, fr.now), new JitPump(fr.ledger, fr.partners, fr.now)];
+  for (let step = 0; step < 20 && fr.state.starts.length < 10; step++) {
+    await Promise.all(rPumps.map((pump) => pump.tick()));
+  }
+  expect(new Set(fr.state.starts.map((start) => start.ref))).toEqual(new Set(rJobs.map((job) => job.runId)));
+  expect(rCalls).toHaveLength(10);
+  expect(rCalls.slice(1).filter((call, i) => call.from < rCalls[i]!.to)).toEqual([]);
+
+  // Free VPS pool (provider-b): boots in parallel across distinct machines with no double-starting.
+  const ff = fixture({ jitAccountConcurrency: 20 });
+  ff.state.machines = 0;
+  ff.state.freeMachines = 10;
+  const fJobs = [];
+  for (let i = 0; i < 10; i++) fJobs.push(await ff.queue({ repoId: 200 + i, name: `Example/f${i}`, sha: String(i).padStart(40, "0") }));
+  const fCalls: { listing: string; from: number; to: number }[] = [];
+  let fClock = 0;
+  const origStart = ff.partners.buyer.startRunnerJob;
+  ff.partners.buyer.startRunnerJob = async (input) => {
+    const call = { listing: input.listing, from: ++fClock, to: Infinity };
+    fCalls.push(call);
+    await Bun.sleep(2);
+    try { return await origStart(input); } finally { call.to = ++fClock; }
+  };
+  const fPumps = [ff.pump, new JitPump(ff.ledger, ff.partners, ff.now), new JitPump(ff.ledger, ff.partners, ff.now)];
+  for (let step = 0; step < 10 && ff.state.starts.length < 10; step++) {
+    await Promise.all(fPumps.map((pump) => pump.tick()));
+  }
+  expect(new Set(ff.state.starts.map((start) => start.ref))).toEqual(new Set(fJobs.map((job) => job.runId)));
+  expect(fCalls).toHaveLength(10);
+  expect(fCalls.some((a, i) => fCalls.slice(i + 1).some((b) => b.from < a.to && a.from < b.to))).toBe(true);
 });
 
-test("a machine that has not come up yet, in either lane, holds back the next label job", async () => {
-  const f = fixture({ checkRuns: true });
-  f.state.machines = 3;
-  const jobs = [await f.queue({ repoId: 22, name: "Example/r22" }), await f.queue({ repoId: 23, name: "Example/r23", sha: "b".repeat(40) })];
-  f.state.startJob = f.rj({ ref: jobs[0]!.runId, status: "starting", start: null });
+test("restricted pool (provider-a) is picked first with serial boot + 1-per-repo, while overflow jobs spill immediately onto the free VPS pool in parallel", async () => {
+  const f = fixture({ jitAccountConcurrency: 4 });
+  f.state.machines = 2; // big-0, big-1 (provider-a -> restricted)
+  f.state.freeMachines = 2; // vps-0, vps-1 (provider-b -> free VPS)
+  const origStart = f.partners.buyer.startRunnerJob;
+  f.partners.buyer.startRunnerJob = async (input) => {
+    if (input.listing.startsWith("big-")) {
+      f.state.startJob = f.rj({ id: `rj_${input.ref.slice(0, 16).replace(/-/g, "0")}`, ref: input.ref, status: "starting", start: null });
+    }
+    return origStart(input);
+  };
+  // Repo 22 queues 2 jobs (j1, j2) and Repo 23 queues 1 job (j3).
+  const j1 = await f.queue({ repoId: 22, name: "Example/r22", sha: "a".repeat(40) });
+  const j2 = await f.queue({ repoId: 22, name: "Example/r22", sha: "b".repeat(40) });
+  const j3 = await f.queue({ repoId: 23, name: "Example/r23", sha: "c".repeat(40) });
+  // Tick 1: j1 takes restricted provider-a (big-0, restricted-first!); while big-0 is booting (AND repo 22 holds 1 restricted machine),
+  // j2 and j3 overflow straight onto vps-0 and vps-1 in parallel in the SAME tick — big-1 is NOT started concurrently!
   await f.pump.tick();
-  await f.pump.tick();
-  expect(f.state.starts.map((start) => start.ref)).toEqual([jobs[0]!.runId]);
-  enableDispatchRepo(f);
-  const made = f.store.enqueue({ repo: f.store.getRepo(22)!, sha: "e".repeat(40), pr: null, userId: f.user });
-  if (!made.ok) throw new Error(made.message);
-  const dispatched = new SponsorLedger(f.db, f.store, f.now);
-  expect(dispatched.reserve(dispatched.next()!, f.policy, 2)).toBeNull();
-  f.state.job = f.rj({ ref: jobs[0]!.runId });
-  await f.pump.tick();
-  expect(f.state.starts.map((start) => start.ref)).toEqual(jobs.map((job) => job.runId));
+  expect(f.state.starts.map((s) => [s.ref, s.listing])).toEqual([
+    [j1.runId, "big-0"],
+    [j2.runId, "vps-0"],
+    [j3.runId, "vps-1"],
+  ]);
+  const pools = Object.fromEntries(
+    f.db.query<{ run_id: string; pool: string }, []>("SELECT run_id, pool FROM sponsor_orders").all().map((r) => [r.run_id, r.pool]),
+  );
+  expect(pools).toEqual({ [j1.runId]: "restricted", [j2.runId]: "free", [j3.runId]: "free" });
 
-  expect(dispatched.reserve(dispatched.next()!, f.policy, 2)).not.toBeNull();
-  const third = await f.queue({ repoId: 24, name: "Example/r24", sha: "c".repeat(40) });
+  // Tick 2 while j1 is still booting on big-0: repo 24 (j4) waits because vps-0/1 are full and big-0 is still booting (no 2nd provider-a boot!).
+  const j4 = await f.queue({ repoId: 24, name: "Example/r24", sha: "d".repeat(40) });
   await f.pump.tick();
-  expect(f.state.starts.map((start) => start.ref)).not.toContain(third.runId);
+  expect(f.state.starts).toHaveLength(3);
+  expect(f.order(j4.runId)?.capacity_limited ?? 0).toBe(0);
+
+  // Once j1 finishes booting on big-0, j4 (repo 24) immediately takes big-1 on the restricted pool!
+  const j1OrderId = f.order(j1.runId)!.order_id!;
+  f.partners.buyer.runnerJob = async (id) => (id === j1OrderId
+    ? f.rj({ id, ref: j1.runId, status: "running", start: f.now() })
+    : f.rj({ id, status: "running", start: f.now() }));
+  await f.pump.tick();
+  expect(f.state.starts.map((s) => [s.ref, s.listing])).toEqual([
+    [j1.runId, "big-0"],
+    [j2.runId, "vps-0"],
+    [j3.runId, "vps-1"],
+    [j4.runId, "big-1"],
+  ]);
 });
 
 test("a job waiting for a big machine lets smaller ones use only the machines it cannot use", async () => {
-  const f = fixture();
+  const f = fixture({ jitAccountConcurrency: 4 });
   f.state.machines = 1;
   f.state.smallMachines = 1;
   const running = await f.queue({ repoId: 22, name: "Example/r22", labels: ["openci-4vcpu"] });
@@ -1971,8 +2082,9 @@ test("a job waiting for a big machine lets smaller ones use only the machines it
 });
 
 test("a start refused for want of a machine rests its size line, and no other job takes a machine that would fit it", async () => {
-  const f = fixture();
-  f.state.machines = 9;
+  const f = fixture({ jitAccountConcurrency: 4 });
+  f.state.machines = 0;
+  f.state.freeMachines = 9;
   const jobs = [await f.queue({ repoId: 22, name: "Example/r22", labels: ["openci-4vcpu"] })];
   f.state.refuse = new Set([jobs[0]!.runId]);
   await f.pump.tick();
@@ -1989,8 +2101,9 @@ test("a start refused for want of a machine rests its size line, and no other jo
 });
 
 test.each([[429, null], [402, null], [409, "daily_budget"]] as const)("a start refused by an account limit (%i %s) gives its reservation back and rests every waiting job", async (status, code) => {
-  const f = fixture();
-  f.state.machines = 9;
+  const f = fixture({ jitAccountConcurrency: 4 });
+  f.state.machines = 0;
+  f.state.freeMachines = 9;
   const jobs = [
     await f.queue({ repoId: 22, name: "Example/r22" }),
     await f.queue({ repoId: 23, name: "Example/r23", sha: "b".repeat(40) }),
@@ -2844,7 +2957,7 @@ test("a runner that picks a job OpenCI closed opens it again and finishes it, an
   expect(stops()).toBe(before);
   const again = runOfJob(f, c.jobId);
   expect(again).not.toBe(c.runId);
-  // Same repo (22) waits until c's running machine finishes b, then starts the requeued job on the next machine.
+  // Same repo (22) on the restricted pool waits until c's running machine finishes b, then starts the requeued job on the next machine.
   expect(f.state.starts.at(-1)!.ref).toBe(c.runId);
   await f.finished(b.jobId, c.runId, "success");
   f.state.job = f.rj({ id: f.order(c.runId)!.order_id!, ref: c.runId, status: "done", end: f.now(), seconds: 10, charged: 500 });
@@ -2974,8 +3087,9 @@ test("the buyer client sends the locked-tier request and never exposes the selle
     listing("taken", { free: 0 }), listing("over", { rate_uusd_per_sec: 700 }));
   expect(requests.at(-1)).toMatchObject({ url: "https://sponsor.test/api/market", method: "GET" });
   expect([take(size), take(size), take(size), take(size), take(size)]).toEqual([
-    { kind: "free", listing: "a", rate: 3 }, { kind: "free", listing: "b", rate: 3 }, { kind: "free", listing: "b", rate: 3 }, { kind: "free", listing: "dear", rate: 6 }, { kind: "busy" }]);
-  expect((await rooms(listing("a"), listing("dear", { rate_uusd_per_sec: 6 })))(size, [], new Set(["a"]))).toEqual({ kind: "free", listing: "dear", rate: 6 });
+    { kind: "free", listing: "a", rate: 3, pool: "free" }, { kind: "free", listing: "b", rate: 3, pool: "free" }, { kind: "free", listing: "b", rate: 3, pool: "free" }, { kind: "free", listing: "dear", rate: 6, pool: "free" }, { kind: "busy" }]);
+  expect((await rooms(listing("a"), listing("dear", { rate_uusd_per_sec: 6 })))(size, [], new Set(["a"]))).toEqual({ kind: "free", listing: "dear", rate: 6, pool: "free" });
+  expect((await rooms(listing("box", { provider: "provider-a", rate_uusd_per_sec: 5 }), listing("vps", { provider: null, rate_uusd_per_sec: 2 })))(size)).toEqual({ kind: "free", listing: "box", rate: 5, pool: "restricted" });
   expect((await rooms(listing("a", { free: 0 }), listing("b", { takes_job: false }), listing("c", { tier: "open" })))(size)).toEqual({ kind: "busy" });
   expect((await rooms())(size)).toEqual({ kind: "busy" });
   expect((await rooms(listing("a", { memory_gib: 2 }), listing("b", { tier: "open" })))(size)).toEqual({ kind: "none" });
@@ -3898,18 +4012,18 @@ test("CRIT-05 (BLK-01): real Sponsor client resolves provider listing on conclud
         marketCalls += 1;
         return Response.json({
           repos: [], jobs: [],
-          runners: [{ slug: "provider-a-1", provider: "provider-a", rate_uusd_per_sec: 2 }],
+          runners: [{ slug: "provider-b-1", provider: "provider-b", rate_uusd_per_sec: 2 }],
         });
       }
       if (url.pathname === "/api/market") {
         return Response.json({
-          runners: [{ slug: "provider-a-1", status: "online", tier: "locked", rate_uusd_per_sec: 2, vcpu: 4, memory_gib: 8, takes_job: true, free: 1 }],
+          runners: [{ slug: "provider-b-1", status: "online", tier: "locked", rate_uusd_per_sec: 2, vcpu: 4, memory_gib: 8, takes_job: true, free: 1 }],
         });
       }
       if (url.pathname === "/api/v1/runner-jobs" && req.method === "POST") {
         const body = (await req.json()) as { ref: string };
         const id = `rj_${String(seq++).padStart(16, "0")}`;
-        const job = { id, ref: body.ref, status: "running", listing: "provider-a-1", tier: "locked", startedAt: f.now(), endedAt: null, seconds: 0, chargedUusd: 0, usdPerHour: 0.0072 };
+        const job = { id, ref: body.ref, status: "running", listing: "provider-b-1", tier: "locked", startedAt: f.now(), endedAt: null, seconds: 0, chargedUusd: 0, usdPerHour: 0.0072 };
         jobs.set(id, job);
         return Response.json({ job }, { status: 201 });
       }
@@ -4441,4 +4555,616 @@ test.each([
   await new JitPump(f.ledger, f.partners, f.now).tick();
   expect(f.order(ran)).toMatchObject({ state: "closed", seconds: 3600, charged_uusd: 7200 });
   expect(f.store.credit(f.user).spent).toBe(3600);
+});
+
+test("OPENCI_USER_CONCURRENCY elevates one account above the free cap of 2 while free accounts stay at 2 with no daily usage limit", async () => {
+  const f = fixture({ userConcurrency: new Map([[1, 4]]) });
+  f.state.machines = 0;
+  f.state.freeMachines = 10;
+  // f.user (id=1) is elevated to 4 concurrent jobs across repos.
+  const elevated: { runId: string; jobId: number }[] = [];
+  for (let i = 0; i < 5; i++) {
+    elevated.push(await f.queue({ repoId: 200 + i, name: `Example/e${i}`, sha: String(i).padStart(40, "0") }));
+  }
+  // freeUser (id=2) stays at the free cap of 2 concurrent jobs total.
+  const freeUser = f.store.upsertUser("free@local.test", 6001);
+  f.db.run("INSERT INTO runner_installs(id, org, sender_id, created_at) VALUES (88, 'FreeOrg', 6001, 1)");
+  const freeJobs: { runId: string; jobId: number }[] = [];
+  for (let i = 0; i < 3; i++) {
+    freeJobs.push(await f.queue({ install: 88, owner: "FreeOrg", repoId: 300 + i, name: `FreeOrg/f${i}`, sha: String(10 + i).padStart(40, "0") }));
+  }
+  expect(f.ledger.accountConcurrencyFor(f.user)).toBe(4);
+  expect(f.ledger.accountConcurrencyFor(freeUser)).toBe(2);
+  await f.pump.tick();
+  expect(f.state.starts.filter((s) => elevated.some((j) => j.runId === s.ref))).toHaveLength(4);
+  expect(f.state.starts.filter((s) => freeJobs.some((j) => j.runId === s.ref))).toHaveLength(2);
+
+  // Free user completes both jobs and immediately starts more on the same day with no daily usage limit.
+  const settled = new Set([freeJobs[0]!.runId, freeJobs[1]!.runId]);
+  const settledOrderIds = new Map(
+    [freeJobs[0]!, freeJobs[1]!].map((j) => [f.order(j.runId)!.order_id!, j.runId]),
+  );
+  for (let i = 0; i < 2; i++) {
+    const j = freeJobs[i]!;
+    await f.hook(workflowJob("in_progress", { install: 88, owner: "FreeOrg", repoId: 300 + i, name: `FreeOrg/f${i}`, jobId: j.jobId, runner: runnerName(j.runId) }));
+    await f.hook(workflowJob("completed", { install: 88, owner: "FreeOrg", repoId: 300 + i, name: `FreeOrg/f${i}`, jobId: j.jobId, runner: runnerName(j.runId), conclusion: "success" }));
+  }
+  f.partners.buyer.runnerJob = async (id) => {
+    const doneRef = settledOrderIds.get(id);
+    if (doneRef && settled.has(doneRef)) return f.rj({ id, ref: doneRef, status: "done", end: f.now(), seconds: 3600, charged: 7200 });
+    return f.rj({ id, status: "running", start: f.now() });
+  };
+  const freeJob4 = await f.queue({ install: 88, owner: "FreeOrg", repoId: 303, name: "FreeOrg/f3", sha: "f".repeat(40) });
+  await f.pump.tick();
+  expect(f.state.starts.map((s) => s.ref)).toContain(freeJobs[2]!.runId);
+  expect(f.state.starts.map((s) => s.ref)).toContain(freeJob4.runId);
+});
+
+test("MultiProviderRouter overflows to direct VPS free pool without metered spend or 30/10m Sponsor throttle", async () => {
+  const vpsStarts: { ref: string; listing: string }[] = [];
+  const vpsProvider: ComputeProvider = {
+    name: "vps",
+    capabilities: VPS_CAPABILITIES,
+    policy: spendPolicy({ OPENCI_DAILY_UUSD: "0" }),
+    rooms: async () => () => ({ kind: "free", listing: "vps-pool-a", rate: 0, pool: "free" }),
+    startRunnerJob: async (input) => {
+      vpsStarts.push({ ref: input.ref, listing: input.listing });
+      return {
+        id: `rj_vpsp${String(vpsStarts.length).padStart(12, "0")}`,
+        ref: input.ref, status: "running", runner: "vps-node", start: 1_800_000_000_000,
+        end: null, seconds: 0, charged: 0, rate: 0, providerListing: true, noCharge: true,
+      };
+    },
+    runnerJob: async (id) => ({
+      id, ref: null, status: "running", runner: "vps-node", start: 1_800_000_000_000,
+      end: null, seconds: 0, charged: 0, rate: 0, providerListing: true, noCharge: true,
+    }),
+    runnerJobs: async () => [],
+    stopRunnerJob: async () => {},
+    marketListings: async () => new Map([["vps-pool-a", { provider: true, rate: 0 }]]),
+  };
+  const router = new MultiProviderRouter([vpsProvider]);
+  const f = fixture({ jitAccountConcurrency: 40, maxStartsPerTick: 35, router });
+  for (let i = 0; i < 32; i++) {
+    await f.queue({ repoId: 500 + i, name: `Example/k${i}`, sha: String(100 + i).padStart(40, "0") });
+  }
+  // Even with policy.daily === 0 and >30 jobs in one tick, direct VPS free pool starts all 32 in one tick.
+  await f.pump.tick();
+  expect(vpsStarts).toHaveLength(32);
+  expect(dailySpend(f.db, f.now())).toBe(0);
+  const rows = f.db.query<{ provider: string; listing: string; pool: string }, []>(
+    "SELECT DISTINCT provider, listing, pool FROM sponsor_orders WHERE requested_at IS NOT NULL",
+  ).all();
+  expect(rows).toEqual([{ provider: "vps", listing: "vps-pool-a", pool: "free" }]);
+});
+
+test("runningPollMs throttles redundant provider polls for steady-state running jobs but never delays completion, pause, or boot", async () => {
+  const f = fixture({ runningPollMs: 15_000 });
+  let polls = 0;
+  const origRunnerJob = f.partners.buyer.runnerJob;
+  f.partners.buyer.runnerJob = async (id) => {
+    polls++;
+    return origRunnerJob(id);
+  };
+  const job = await f.queue();
+  await f.pump.tick();
+  await f.running(job.jobId, job.runId);
+  // First sync after running polls immediately and records lastSyncedAt.
+  await f.pump.tick();
+  expect(polls).toBe(1);
+  // 5s and 10s later (< 15s): steady-state running job skips redundant runnerJob() polls.
+  f.advance(5_000);
+  await f.pump.tick();
+  f.advance(5_000);
+  await f.pump.tick();
+  expect(polls).toBe(1);
+  // At 15s elapsed: polls again.
+  f.advance(5_000);
+  await f.pump.tick();
+  expect(polls).toBe(2);
+  // A completion webhook arriving 1s later bypasses runningPollMs immediately and settles.
+  f.advance(1_000);
+  await f.finished(job.jobId, job.runId, "success");
+  f.state.job = f.rj({ id: f.order(job.runId)!.order_id!, ref: job.runId, status: "done", end: f.now(), seconds: 20, charged: 40 });
+  await f.pump.tick();
+  expect(polls).toBe(3);
+  expect(f.order(job.runId)).toMatchObject({ state: "closed", seconds: 20 });
+
+  // Bypass checks: (1) booting (started_at === null) always polls; (2) operator pause always polls;
+  // (3) JOB_RECHECK_MS due always polls; (4) late-start (started_at - requested_at > runDeadline) always polls.
+  const f2 = fixture({ runningPollMs: 15_000 });
+  let polls2 = 0;
+  const orig2 = f2.partners.buyer.runnerJob;
+  f2.partners.buyer.runnerJob = async (id) => { polls2++; return orig2(id); };
+  f2.state.startJob = f2.rj({ id: "rj_boot000000000001", status: "starting", start: null });
+  const j2 = await f2.queue({ jobId: 910 });
+  await f2.pump.tick();
+  await f2.running(j2.jobId, j2.runId);
+  f2.state.job = f2.rj({ id: "rj_boot000000000001", ref: j2.runId, status: "starting", start: null });
+  await f2.pump.tick();
+  f2.advance(1_000);
+  await f2.pump.tick();
+  expect(polls2).toBe(2); // booting (started_at === null) never throttled
+  // Once running, operator pause bypasses runningPollMs immediately (even 1s after last sync)
+  f2.state.job = f2.rj({ id: "rj_boot000000000001", ref: j2.runId, status: "running", start: f2.now() });
+  await f2.pump.tick();
+  const afterRunning = polls2;
+  f2.advance(1_000);
+  f2.state.paused = true;
+  await f2.pump.tick();
+  expect(polls2).toBe(afterRunning + 1);
+  // Late-start bypasses runningPollMs immediately
+  const f3 = fixture({ runningPollMs: 15_000 });
+  let polls3 = 0;
+  const orig3 = f3.partners.buyer.runnerJob;
+  f3.partners.buyer.runnerJob = async (id) => { polls3++; return orig3(id); };
+  const j3 = await f3.queue({ jobId: 911 });
+  await f3.pump.tick();
+  await f3.running(j3.jobId, j3.runId);
+  const reqAt = f3.order(j3.runId)!.requested_at!;
+  f3.db.run("UPDATE sponsor_orders SET started_at = ? WHERE run_id = ?", [reqAt + (JIT_TIMEOUT_SEC + 400) * 1000, j3.runId]);
+  await f3.pump.tick();
+  const afterLate = polls3;
+  f3.advance(1_000);
+  await f3.pump.tick();
+  expect(polls3).toBe(afterLate + 1);
+});
+
+test("CR-18: dispatch lane starting order blocks restricted JIT serial boot while free VPS pool still overflows", async () => {
+  const f = fixture();
+  f.state.machines = 2;
+  f.state.freeMachines = 0;
+  // Insert a starting dispatch-lane order (pool defaults to 'restricted', started_at IS NULL)
+  f.db.run("INSERT INTO repos(id, full_name, installation_id, default_branch, updated_at) VALUES (99, 'Example/disp', 77, 'main', 1)");
+  f.db.run("INSERT INTO runs(id, repo_id, repo, sha, user_id, status, created_at) VALUES ('disp-1', 99, 'Example/disp', ?, ?, 'queued', 1)", ["d".repeat(40), f.user]);
+  f.db.run("INSERT INTO sponsor_orders(run_id, state, requested_at, reserved, pool) VALUES ('disp-1', 'dispatching', ?, 100, 'restricted')", [f.now()]);
+  const other = f.store.upsertUser("other-disp@local.test", 6101);
+  f.db.run("INSERT INTO runner_installs(id, org, sender_id, created_at) VALUES (81, 'OtherDisp', 6101, 1)");
+  const j1 = await f.queue({ install: 81, owner: "OtherDisp", repoId: 801, name: "OtherDisp/r1", jobId: 2200 });
+  // Restricted-only: blocked by dispatch lane's booting machine
+  await f.pump.tick();
+  expect(f.state.starts).toHaveLength(0);
+  // Adding a free VPS listing allows j1 to overflow onto the free pool immediately
+  f.state.freeMachines = 1;
+  await f.pump.tick();
+  expect(f.state.starts.map((s) => s.ref)).toEqual([j1.runId]);
+  expect(f.db.query<{ pool: string }, [string]>("SELECT pool FROM sponsor_orders WHERE run_id = ?").get(j1.runId)).toEqual({ pool: "free" });
+  expect(other).toBeGreaterThan(0);
+});
+
+test("CR-15: Wave 1 restrictedBlocked job is picked up in Wave 2 of the same tick once Wave 1 restricted boot finishes immediately", async () => {
+  const f = fixture({ jitAccountConcurrency: 4, maxStartsPerTick: 4 });
+  f.state.machines = 2;
+  f.state.freeMachines = 0;
+  const r1 = await f.queue({ repoId: 701, name: "Example/w1", jobId: 2300, sha: "1".repeat(40) });
+  f.advance(1);
+  const r2 = await f.queue({ repoId: 702, name: "Example/w2", jobId: 2301, sha: "2".repeat(40) });
+  // Default fixture startRunnerJob returns status='running' with start=now, so Wave 1 completes boot immediately.
+  // Wave 1 must NOT add r2 to cross-wave `seen` when r2 hits `restrictedBlocked`, allowing Wave 2 to start r2 in the same tick!
+  await f.pump.tick();
+  expect(f.state.starts.map((s) => s.ref)).toEqual([r1.runId, r2.runId]);
+});
+
+test("CR-3a/b/c & CR-16: SponsorProvider + direct VPS router overflows on pacing/429/daily-cap without freezing VPS, guards partial snapshot SIZE_NOTE, and settles unmetered VPS at 0 uusd", async () => {
+  let time = 1_800_000_000_000;
+  const now = () => time;
+  const fbStarts: string[] = [];
+  const vpsStarts: string[] = [];
+  let fbError: Error | null = null;
+  let fbRoomsError: Error | null = null;
+  const fbPolicy = spendPolicy({});
+  const fbJobs = new Map<string, RunnerJob>();
+  const fbClient = {
+    policy: fbPolicy,
+    market: marketStub(),
+    lockedRooms: async () => {
+      if (fbRoomsError) throw fbRoomsError;
+      return lockedRooms([
+        { slug: "provider-a-1", provider: "provider-a", vcpu: 8, memory_gib: 16, tier: "locked", status: "online", takes_job: true, free: 2, rate_uusd_per_sec: 2 },
+      ], fbPolicy.hourly);
+    },
+    startRunnerJob: async (input: { ref: string; listing: string; maxRate: number }) => {
+      if (fbError) throw fbError;
+      fbStarts.push(input.ref);
+      const j: RunnerJob = { id: `rj_fb${String(fbStarts.length).padStart(14, "0")}`, ref: input.ref, status: "running", runner: "provider-a-1", start: time, end: null, seconds: 0, charged: 0, rate: input.maxRate, providerListing: true, noCharge: false };
+      fbJobs.set(j.id, j);
+      return j;
+    },
+    runnerJob: async (id: string) => fbJobs.get(id) ?? { id, ref: null, status: "done", runner: "provider-a-1", start: time, end: time, seconds: 10, charged: 20, rate: 2, providerListing: true, noCharge: false },
+    runnerJobs: async () => [...fbJobs.values()],
+    stopRunnerJob: async () => {},
+  };
+  const vpsJobs = new Map<string, RunnerJob>();
+  const vpsProvider: ComputeProvider = {
+    name: "vps",
+    capabilities: VPS_CAPABILITIES,
+    policy: spendPolicy({ OPENCI_DAILY_UUSD: "0" }),
+    rooms: async () => (size) => size.minVcpu <= 4
+      ? { kind: "free", listing: "vps-4vcpu", rate: 0, pool: "free" }
+      : { kind: "none" },
+    startRunnerJob: async (input) => {
+      vpsStarts.push(input.ref);
+      const j: RunnerJob = { id: `rj_vp${String(vpsStarts.length).padStart(14, "0")}`, ref: input.ref, status: "running", runner: "vps-4vcpu", start: time, end: null, seconds: 0, charged: 0, rate: 0, providerListing: true, noCharge: true };
+      vpsJobs.set(j.id, j);
+      return j;
+    },
+    runnerJob: async (id) => vpsJobs.get(id)!,
+    runnerJobs: async () => [...vpsJobs.values()],
+    stopRunnerJob: async () => {},
+    marketListings: async () => new Map([["vps-4vcpu", { provider: true, rate: 0 }]]),
+  };
+  const fbProvider = new SponsorProvider(fbClient, { maxConcurrentStarts: 8, startPacingMs: 5_000 });
+  const router = new MultiProviderRouter([fbProvider, vpsProvider]);
+  const f = fixture({ jitAccountConcurrency: 10, maxStartsPerTick: 8, router });
+  // Sync fixture clock with provider clock
+  const origAdvance = f.advance;
+  const advance = (ms: number) => { time += ms; origAdvance(ms); };
+
+  // (a)+(b) Restricted-first + startPacingMs mid-tick overflow: j1 takes Sponsor provider-a, j2 overflows to VPS in SAME tick
+  const j1 = await f.queue({ repoId: 901, name: "Example/m1", jobId: 3001, sha: "1".repeat(40) });
+  advance(1);
+  const j2 = await f.queue({ repoId: 902, name: "Example/m2", jobId: 3002, sha: "2".repeat(40) });
+  await f.pump.tick();
+  expect(fbStarts).toEqual([j1.runId]);
+  expect(vpsStarts).toEqual([j2.runId]);
+
+  // (c) Sponsor 429 refusal does NOT freeze VPS for 30s: j3 hits Sponsor 429, releases with cooldown=false, and next tick starts on VPS immediately!
+  advance(6_000);
+  fbError = new SponsorError(429, "rate_limited");
+  const j3 = await f.queue({ repoId: 903, name: "Example/m3", jobId: 3003, sha: "3".repeat(40) });
+  await f.pump.tick();
+  expect(fbStarts).toEqual([j1.runId]);
+  expect(f.run(j3.runId).status).toBe("queued");
+  // Without advancing 30s (just +1s), j3 immediately overflows to VPS while Sponsor stays in providerLimitUntil
+  advance(1_000);
+  fbError = null;
+  await f.pump.tick();
+  expect(vpsStarts).toEqual([j2.runId, j3.runId]);
+
+  // (d) Sponsor transient rooms() error (partial snapshot) must NOT close an 8vcpu job with SIZE_NOTE even though VPS only supports 4vcpu
+  advance(35_000);
+  fbRoomsError = new Error("sponsor 503");
+  const j8 = await f.queue({ repoId: 904, name: "Example/m4", jobId: 3004, labels: ["openci-8vcpu"], sha: "4".repeat(40) });
+  await f.pump.tick();
+  expect(f.run(j8.runId).status).toBe("queued");
+  fbRoomsError = null;
+
+  // (e) Unmetered VPS settles with charged_uusd = 0 (not NULL) so ChargeFill never queries Sponsor for VPS orders
+  await f.running(j2.jobId, j2.runId);
+  await f.finished(j2.jobId, j2.runId, "success");
+  const vpsOrderId = f.order(j2.runId)!.order_id!;
+  vpsJobs.set(vpsOrderId, { ...vpsJobs.get(vpsOrderId)!, status: "done", end: time, seconds: 15, charged: 0, providerListing: false, noCharge: false });
+  await f.pump.tick();
+  expect(f.order(j2.runId)).toMatchObject({ state: "closed", charged_uusd: 0, seconds: 15 });
+  expect(f.db.query<{ provider: string }, [string]>("SELECT provider FROM sponsor_orders WHERE run_id = ?").get(j2.runId)).toEqual({ provider: "vps" });
+});
+
+test("CR-9: derived run metadata stays consistent across adopt() debt refusal, reopen(), and Store.purge()", async () => {
+  // Put user in debt past refuse threshold so adopt() refuses the queued JIT run
+  const debtCfg = loadConfig({
+    OPENCI_ORIGIN: "https://openci.test", OPENCI_PUBLIC_REPOS: "1", OPENCI_SPONSOR_ONLY: "1",
+    OPENCI_WORKER_TOKEN: "x".repeat(40), GITHUB_APP_ID: "1", GITHUB_CLIENT_ID: "a", GITHUB_CLIENT_SECRET: "b",
+    GITHUB_APP_SLUG: "test", GITHUB_PRIVATE_KEY: "fake", GITHUB_WEBHOOK_SECRET: WEBHOOK_SECRET,
+    OPENCI_CREDIT_REFUSE: "-10",
+  });
+  if (!debtCfg.ok) throw new Error("bad config");
+  const db = openDb(":memory:");
+  dbs.push(db);
+  let now = 1_800_000_000_000;
+  const store = new Store(db, debtCfg.config, () => now);
+  const jit = new JitStore(db, store, debtCfg.config, () => now);
+  const uid = store.upsertUser("debtor@local.test", 7001);
+  db.run("INSERT INTO repos(id, full_name, installation_id, default_branch, updated_at) VALUES (55, 'DebtOrg/r', 0, 'main', 1)");
+  db.run("INSERT INTO runs(id, repo_id, repo, sha, user_id, status, created_at, finished_at) VALUES ('old-debt', 55, 'DebtOrg/r', ?, ?, 'passed', 1, 2)", ["a".repeat(40), uid]);
+  db.run("INSERT INTO sponsor_orders(run_id, state, requested_at, finished_at, seconds) VALUES ('old-debt', 'closed', 1, 2, 50)");
+  // Queue a JIT run BEFORE runner_installs links it, then link and adopt() -> refused for debt with meta_ready = 1
+  const created = jit.webhook(workflowJob("queued", { install: 77, owner: "DebtOrg", repoId: 55, name: "DebtOrg/r", jobId: 8801, sha: "b".repeat(40) }), "delivery-debt-adopt-1", false) as { runId: string; created: boolean };
+  expect(created.created).toBe(true);
+  db.run("INSERT INTO runner_installs(id, org, sender_id, created_at) VALUES (77, 'DebtOrg', 7001, 1)");
+  jit.adopt();
+  const listed = store.list(uid).find((r) => r.id === created.runId)!;
+  expect(listed.status).toBe("error");
+  expect(listed.reason).toContain("credit");
+
+  // reopen() via pickupInProgress resets derived metadata columns cleanly on a closed-but-running JIT run
+  db.run("INSERT INTO sponsor_orders(run_id, ref_run, state, requested_at, reserved, gh_runner) VALUES (?, ?, 'running', ?, 100, 31)", [created.runId, created.runId, now]);
+  jit.pickupInProgress(77, 8801, runnerName(created.runId), 31);
+  expect(db.query("SELECT status, meta_ready, error_reason, no_tests, disk_shortage FROM runs WHERE id = ?").get(created.runId))
+    .toEqual({ status: "running", meta_ready: 0, error_reason: null, no_tests: 0, disk_shortage: 0 });
+
+  // Store.purge() clears derived metadata alongside log = NULL while keeping meta_ready = 1
+  jit.close(created.runId, "error", "[openci-runner] not enough free disk on this OpenCI runner (1 GB free)");
+  expect(db.query<{ disk_shortage: number; error_reason: string | null }, [string]>(
+    "SELECT disk_shortage, error_reason FROM runs WHERE id = ?",
+  ).get(created.runId)).toMatchObject({ disk_shortage: 1 });
+  now += 31 * DAY_MS;
+  store.purge();
+  expect(db.query("SELECT log, meta_ready, error_reason, no_tests, coverage_json, disk_shortage FROM runs WHERE id = ?").get(created.runId))
+    .toEqual({ log: null, meta_ready: 1, error_reason: null, no_tests: 0, coverage_json: null, disk_shortage: 0 });
+});
+
+test("single Sponsor 2-pool rests only restricted on provider-a 409 and overflows immediately to Linux VPS (provider: null) free pool", async () => {
+  let time = 1_800_000_000_000;
+  const starts: { ref: string; listing: string }[] = [];
+  let failProviderA = true;
+  const policy = spendPolicy({});
+  const fbClient = {
+    policy,
+    market: marketStub([["provider-a-0", true], ["vps-lender-0", true]]),
+    lockedRooms: async () => lockedRooms([
+      { slug: "provider-a-0", provider: "provider-a", vcpu: 4, memory_gib: 8, tier: "locked", status: "online", takes_job: true, offered: true, isolation: "microvm", free: 1, rate_uusd_per_sec: 3 },
+      { slug: "vps-lender-0", provider: null, vcpu: 4, memory_gib: 8, tier: "locked", status: "online", takes_job: true, offered: true, isolation: "microvm", free: 2, rate_uusd_per_sec: 1 },
+    ], policy.hourly),
+    startRunnerJob: async (input: { ref: string; listing: string; maxRate: number }) => {
+      if (failProviderA && input.listing === "provider-a-0") throw new SponsorError(409, "no_capacity_for_size", true);
+      starts.push({ ref: input.ref, listing: input.listing });
+      return { id: `rj_fb${String(starts.length).padStart(14, "0")}`, ref: input.ref, status: "running" as const, runner: input.listing, start: time, end: null, seconds: 0, charged: 0, rate: input.maxRate, providerListing: true, noCharge: false };
+    },
+    runnerJob: async (id: string) => ({ id, ref: null, status: "running" as const, runner: "vps-lender-0", start: time, end: null, seconds: 0, charged: 0, rate: 1, providerListing: true, noCharge: false }),
+    runnerJobs: async () => [],
+    stopRunnerJob: async () => {},
+  };
+  const router = new MultiProviderRouter([new SponsorProvider(fbClient, { maxConcurrentStarts: 8 })]);
+  const f = fixture({ router });
+  const advance = (ms: number) => { time += ms; f.advance(ms); };
+
+  const j1 = await f.queue({ repoId: 910, name: "Example/fb2p", jobId: 4101, sha: "1".repeat(40) });
+  // Tick 1 tries provider-a-0 first, gets 409, rests ONLY sponsor:restricted:openci-2vcpu (no global WAITS.runner / 30s freeze)
+  await f.pump.tick();
+  expect(starts).toEqual([]);
+  expect(f.order(j1.runId)).toMatchObject({ requested_at: null, capacity_limited: 0 });
+  // Tick 2 (+1s, well inside 30s restricted rest) overflows immediately to Linux VPS lender (pool = free)
+  advance(1_000);
+  await f.pump.tick();
+  expect(starts).toEqual([{ ref: j1.runId, listing: "vps-lender-0" }]);
+  expect(f.db.query<{ pool: string }, [string]>("SELECT pool FROM sponsor_orders WHERE run_id = ?").get(j1.runId)).toEqual({ pool: "free" });
+  failProviderA = false;
+});
+
+test("Sponsor parses error.retry_safe and operator-owned VPS listings, and JitPump honors retrySafe over HTTP status", async () => {
+  let reply: () => Response = () => Response.json({ error: { code: "transient_err", retry_safe: true } }, { status: 500 });
+  globalThis.fetch = (async () => reply()) as unknown as typeof fetch;
+  const buyer = new Sponsor(`sp_${"B".repeat(43)}`, spendPolicy({}), "https://sponsor.test");
+
+  const err500 = await buyer.startRunnerJob({ jitconfig: SECRET, ref: "r1", maxSeconds: 3600, listing: "box", maxRate: 2, minVcpu: 2, minMemoryGiB: 4 }).catch((e) => e) as SponsorError;
+  expect(err500).toBeInstanceOf(SponsorError);
+  expect(err500.status).toBe(500);
+  expect(err500.retrySafe).toBe(true);
+
+  reply = () => Response.json({ error: { code: "uncertain_err", retry_safe: false } }, { status: 503 });
+  const err503 = await buyer.startRunnerJob({ jitconfig: SECRET, ref: "r1", maxSeconds: 3600, listing: "box", maxRate: 2, minVcpu: 2, minMemoryGiB: 4 }).catch((e) => e) as SponsorError;
+  expect(err503).toBeInstanceOf(SponsorError);
+  expect(err503.status).toBe(503);
+  expect(err503.retrySafe).toBe(false);
+
+  // Operator-owned Linux VPS (provider: null, operator: true) is treated as providerListing = true in both market() and runnerJob()
+  reply = () => Response.json({
+    repos: [], jobs: [],
+    runners: [{ slug: "op-vps-1", provider: null, operator: true, rate_uusd_per_sec: 0 }],
+  });
+  const snap = await buyer.market();
+  expect(snap.listings.get("op-vps-1")).toEqual({ provider: true, rate: 0 });
+
+  reply = () => Response.json({
+    job: { id: "rj_OPERATOR00000001", ref: "r-op", runner: "op-vps-1", operator: true, status: "done", startedAt: 1000, endedAt: 2000, seconds: 10, chargedUusd: 0 },
+  });
+  const opJob = await buyer.runnerJob("rj_OPERATOR00000001");
+  expect(opJob.providerListing).toBe(true);
+
+  // JitPump: HTTP 500 with retrySafe=true releases immediately; HTTP 503 with retrySafe=false throws & keeps reservation for sync
+  const f = fixture();
+  const j1 = await f.queue({ repoId: 911, name: "Example/rs1", jobId: 4201, sha: "1".repeat(40) });
+  f.state.startError = new SponsorError(500, "transient_err", true);
+  await f.pump.tick();
+  expect(f.order(j1.runId)).toMatchObject({ requested_at: null, reserved: 0, gh_runner: null });
+
+  f.advance(31_000);
+  f.state.startError = new SponsorError(503, "uncertain_err", false);
+  await expect(f.pump.tick()).rejects.toBeInstanceOf(SponsorError);
+  // Reservation stayed open so sync() can reconcile whether the machine actually started
+  expect(f.order(j1.runId)?.requested_at).not.toBeNull();
+});
+
+test("sync post-locate pause grace protects an unreleased peer-process order when pause flips during locate()", async () => {
+  let time = 1_800_000_000_000;
+  let onLocate: (() => void) | null = null;
+  const policy = spendPolicy({});
+  const fbClient = {
+    policy,
+    market: marketStub(),
+    lockedRooms: async () => lockedRooms([], policy.hourly),
+    startRunnerJob: async () => { throw new Error("unused"); },
+    runnerJob: async () => { throw new SponsorError(404); },
+    runnerJobs: async () => {
+      onLocate?.();
+      return [];
+    },
+    stopRunnerJob: async () => {},
+  };
+  const router = new MultiProviderRouter([new SponsorProvider(fbClient)]);
+  const f = fixture({ router });
+  const advance = (ms: number) => { time += ms; f.advance(ms); };
+
+  const j1 = await f.queue({ repoId: 912, name: "Example/grace", jobId: 4301, sha: "1".repeat(40) });
+  // Simulate a peer process that just reserved the order (order_id=NULL, gh_runner=NULL, started_at=NULL, 10s ago)
+  f.db.run(
+    "INSERT INTO sponsor_orders(run_id, ref_run, state, requested_at, reserved, provider, pool) VALUES (?, ?, 'reserved', ?, 100, 'sponsor', 'restricted')",
+    [j1.runId, j1.runId, f.now() - 10_000],
+  );
+  // Pause flips MID-locate() after the pre-locate stopped() check already passed
+  onLocate = () => { f.state.paused = true; };
+  await f.pump.tick();
+  expect(f.run(j1.runId).status).toBe("queued");
+  expect(f.order(j1.runId)?.finished_at).toBeNull();
+
+  // Once past the 90s peer-process grace window, pause cancels the run; past START_LOST_MS (180s), the lost order settles cleanly
+  onLocate = null;
+  advance(95_000);
+  await f.pump.tick();
+  expect(f.run(j1.runId).status).toBe("cancelled");
+  advance(90_000);
+  await f.pump.tick();
+  expect(f.order(j1.runId)?.finished_at).not.toBeNull();
+});
+
+test("reportStoppedLine counts queued same-repo jobs waiting behind a stuck restricted booting order", async () => {
+  const f = fixture({ jitAccountConcurrency: 4 });
+  f.state.machines = 1;
+  f.state.freeMachines = 0;
+  const j1 = await f.queue({ repoId: 22, name: "Example/kit", jobId: 4401, sha: "1".repeat(40) });
+  f.advance(1);
+  await f.queue({ repoId: 22, name: "Example/kit", jobId: 4402, sha: "2".repeat(40) });
+  // j1 starts but stays in 'starting' (start: null)
+  f.state.startJob = f.rj({ id: "rj_STUCK00000000001", ref: j1.runId, status: "starting", start: null });
+  await f.pump.tick();
+  expect(f.order(j1.runId)).toMatchObject({ state: "dispatching" });
+  expect(f.db.query<{ started_at: number | null }, [string]>("SELECT started_at FROM sponsor_orders WHERE run_id = ?").get(j1.runId)).toEqual({ started_at: null });
+
+  // Advance past LINE_STOPPED_MS (5m): second job on the SAME repo 22 must be counted as waiting!
+  f.advance(5 * 60_000 + 1_000);
+  await f.pump.tick();
+  expect(f.logs.some((line) => line.includes("label line stopped: 1 jobs wait for order"))).toBe(true);
+});
+
+test("Review #682 #1: queued job immediately uses a newly online free pool during restricted 30s rest instead of waiting 30s", async () => {
+  const f = fixture();
+  f.state.machines = 1;
+  f.state.freeMachines = 0;
+  const j1 = await f.queue({ repoId: 920, name: "Example/rest-refresh-1", jobId: 4501, sha: "1".repeat(40) });
+  const j2 = await f.queue({ repoId: 929, name: "Example/rest-refresh-2", jobId: 4502, sha: "2".repeat(40) });
+  // Restricted 409 on j1 starts a 30s rest while lastHasFreePool=false; j2 stays queued (last_seen=null)
+  f.state.startError = new SponsorError(409, "no_capacity", true);
+  await f.pump.tick();
+  expect(f.order(j1.runId)?.requested_at).toBeNull();
+
+  // 5s later (still inside 30s restricted rest), a free pool listing comes online
+  f.state.startError = null;
+  f.state.freeMachines = 1;
+  f.advance(5_000);
+  await f.pump.tick();
+  // Queued j2 starts immediately on the newly online free pool without waiting out the 30s rest!
+  expect(f.db.query<{ pool: string; requested_at: number | null }, [string]>("SELECT pool, requested_at FROM sponsor_orders WHERE run_id = ?").get(j2.runId))
+    .toMatchObject({ pool: "free" });
+  expect(f.order(j2.runId)?.requested_at).not.toBeNull();
+});
+
+test("Review #682 #2: account B cannot run 3 concurrent JIT jobs when account A's runner picked up B's job (keepPayer)", async () => {
+  const f = fixture({ jitAccountConcurrency: 2 });
+  f.state.machines = 0;
+  f.state.freeMachines = 5;
+  const userA = f.user;
+  const userB = f.store.upsertUser("user-b@example.test", 99_102);
+
+  // Start A's job and B's job in the same installation, then transfer A's open order to B's run (keepPayer=A)
+  const jA = await f.queue({ repoId: 921, name: "Example/a", jobId: 4601, sha: "1".repeat(40) });
+  await f.pump.tick();
+  expect(f.order(jA.runId)?.requested_at).not.toBeNull();
+
+  const installId = f.db.query<{ gh_install: number }, [string]>("SELECT gh_install FROM runs WHERE id = ?").get(jA.runId)!.gh_install;
+  // Create 3 queued jobs owned by user B in the same installation
+  const bIds: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    f.db.run("INSERT INTO repos(id, full_name, installation_id, default_branch, updated_at) VALUES (?, ?, 0, 'main', ?)", [922 + i, `Example/b${i}`, f.now()]);
+    const id = crypto.randomUUID();
+    f.db.run(
+      `INSERT INTO runs(id, repo_id, repo, sha, user_id, status, created_at, gh_job_id, runner_label, source, gh_install)
+       VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, 'openci-2vcpu', 'jit', ?)`,
+      [id, 922 + i, `Example/b${i}`, `${i + 2}`.repeat(40), userB, f.now() + i, 4610 + i, installId],
+    );
+    bIds.push(id);
+  }
+  // Transfer A's open order to B's first run with payer kept as A
+  expect(f.ledger.jit.rule.applyTransfer(jA.runId, bIds[0]!)).toBe(true);
+  expect(f.db.query<{ payer: number | null }, [string]>("SELECT payer FROM sponsor_orders WHERE run_id = ?").get(bIds[0]!)?.payer).toBe(userA);
+  // B already has 1 open JIT run (bIds[0]) even though A is the payer!
+  expect(f.ledger.openCountForAccount(userB)).toBe(1);
+
+  await f.pump.tick();
+  // B may start at most 1 more job (total 2 concurrent, NEVER 3!)
+  const bOpen = f.db.query<{ n: number }, [number]>(
+    "SELECT COUNT(*) AS n FROM sponsor_orders o JOIN runs r ON r.id = o.run_id WHERE r.user_id = ? AND o.requested_at IS NOT NULL AND o.finished_at IS NULL",
+  ).get(userB)!.n;
+  expect(bOpen).toBe(2);
+});
+
+test("Review B1 & B2: mixed provider single-pool rest overflows cleanly to peer provider without spin-loop, and restricted rest + busy free sets WAITS.runner", async () => {
+  // B1: sponsor(mixed: restricted busy, free 1) + vps(free 1); sponsor:free 409 rests -> next tick overflows to vps instead of re-calling sponsor:free
+  const policy = spendPolicy({});
+  let fbCalls = 0;
+  let vpsCalls = 0;
+  const fbClient = {
+    policy,
+    market: marketStub(),
+    lockedRooms: async () => lockedRooms([
+      { slug: "provider-a-a", tier: "locked", provider: "provider-a", vcpu: 2, memory_gib: 4, rate_uusd_per_sec: 2, free: 0, takes_job: true },
+      { slug: "fb-vps-1", tier: "locked", provider: null, isolation: "microvm", vcpu: 2, memory_gib: 4, rate_uusd_per_sec: 2, free: 1, takes_job: true },
+    ], policy.hourly),
+    startRunnerJob: async () => {
+      fbCalls++;
+      throw new SponsorError(409, "busy", true);
+    },
+    runnerJob: async () => { throw new SponsorError(404); },
+    runnerJobs: async () => [],
+    stopRunnerJob: async () => {},
+  };
+  const directVps: ComputeProvider = {
+    name: "vps",
+    capabilities: { pool: "free", maxConcurrentStarts: 4, startPacingMs: 0, startsPer10Min: Infinity, allowsPrivateRepos: true, meteredSpend: false },
+    policy,
+    rooms: async () => {
+      let left = 1;
+      const fn = (() => left-- > 0 ? { kind: "free", listing: "direct-vps-1", rate: 0, pool: "free" } : { kind: "busy" }) as ReturnType<typeof lockedRooms>;
+      Object.defineProperty(fn, "hasFreePool", { value: true });
+      Object.defineProperty(fn, "hasRestrictedPool", { value: false });
+      return fn;
+    },
+    startRunnerJob: async (input) => {
+      vpsCalls++;
+      return { id: "vps_ok_00000001", ref: input.ref, status: "running", runner: "VPS-1", start: 1_800_000_005_000, end: null, seconds: 0, charged: 0, rate: 0, providerListing: true, noCharge: false };
+    },
+    runnerJob: async () => ({ id: "vps_ok_00000001", ref: "x", status: "running", runner: "VPS-1", start: 1_800_000_005_000, end: null, seconds: 0, charged: 0, rate: 0, providerListing: true, noCharge: false }),
+    runnerJobs: async () => [],
+    stopRunnerJob: async () => {},
+    marketListings: async () => new Map(),
+  };
+  const router = new MultiProviderRouter([new SponsorProvider(fbClient), directVps]);
+  const f1 = fixture({ router });
+  const j1 = await f1.queue({ repoId: 930, name: "Example/b1", jobId: 4701, sha: "1".repeat(40) });
+  await f1.pump.tick();
+  expect(fbCalls).toBe(1);
+  expect(vpsCalls).toBe(0);
+  f1.advance(5_000);
+  await f1.pump.tick();
+  // Next tick skips resting sponsor:free and overflows directly to vps without calling sponsor again!
+  expect(fbCalls).toBe(1);
+  expect(vpsCalls).toBe(1);
+  expect(f1.db.query<{ provider: string; pool: string }, [string]>("SELECT provider, pool FROM sponsor_orders WHERE run_id = ?").get(j1.runId))
+    .toEqual({ provider: "vps", pool: "free" });
+
+  // B2: single Sponsor 2-pool where restricted is resting (free=1 in stale snapshot) and free pool is online but busy (free=0) -> marks WAITS.runner instead of looping on restrictedBlocked
+  let f2Fail = true;
+  let f2Free = 1;
+  const f2Client = {
+    policy,
+    market: marketStub(),
+    lockedRooms: async () => lockedRooms([
+      { slug: "provider-a-a", tier: "locked", provider: "provider-a", vcpu: 2, memory_gib: 4, rate_uusd_per_sec: 2, free: 1, takes_job: true },
+      { slug: "fb-vps-1", tier: "locked", provider: null, isolation: "microvm", vcpu: 2, memory_gib: 4, rate_uusd_per_sec: 2, free: f2Free, takes_job: true },
+    ], policy.hourly),
+    startRunnerJob: async () => {
+      if (f2Fail) throw new SponsorError(409, "provider-a_busy", true);
+      throw new Error("should not start when free=0 and restricted resting");
+    },
+    runnerJob: async () => { throw new SponsorError(404); },
+    runnerJobs: async () => [],
+    stopRunnerJob: async () => {},
+  };
+  const f2 = fixture({ router: new MultiProviderRouter([new SponsorProvider(f2Client)]) });
+  const j2 = await f2.queue({ repoId: 931, name: "Example/b2", jobId: 4702, sha: "2".repeat(40) });
+  await f2.pump.tick(); // restricted rests for 30s
+  f2Fail = false;
+  f2Free = 0; // free pool stays online (hasFreePool=true) but busy (free=0) while restricted snapshot still shows 1 free (resting)
+  f2.advance(5_000);
+  await f2.pump.tick();
+  expect(f2.order(j2.runId)?.capacity_limited).toBe(WAITS.runner);
 });

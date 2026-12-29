@@ -45,19 +45,50 @@ export class PendingRevocations {
 
   // 지금 폐기할 토큰 하나. 없으면 undefined.
   next(): string | undefined {
+    return this.due(1)[0];
+  }
+
+  // 지금 폐기할 서로 다른 토큰을 최대 limit 개까지 읽는다. 손상된 행은 즉시 제거한다.
+  due(limit: number): string[] {
+    if (!Number.isInteger(limit) || limit <= 0) return [];
     const now = this.now();
+    const out: string[] = [];
+    const seen = new Set<string>();
     for (;;) {
-      const row = this.db
-        .query<Row, [number, number]>(
-          "SELECT token_hash, sealed FROM pending_revocations WHERE next_attempt_at <= ? AND expires_at > ? ORDER BY next_attempt_at LIMIT 1",
+      const rows = this.db
+        .query<Row, [number, number, string, number]>(
+          `SELECT token_hash, sealed FROM pending_revocations
+           WHERE next_attempt_at <= ? AND expires_at > ?
+             AND token_hash NOT IN (SELECT value FROM json_each(?))
+           ORDER BY next_attempt_at, token_hash LIMIT ?`,
         )
-        .get(now, now);
-      if (!row) return undefined;
-      const token = this.open(row.token_hash, row.sealed);
-      if (token !== undefined) return token;
-      // 앱 비밀값이 바뀌었거나 값이 손상된 행은 풀 수 없으므로 폐기할 수도 없다. 버린다.
-      this.remove(row.token_hash);
+        .all(now, now, JSON.stringify([...seen]), limit - out.length);
+      if (rows.length === 0) return out;
+      let removed = false;
+      for (const row of rows) {
+        const token = this.open(row.token_hash, row.sealed);
+        if (token !== undefined) {
+          seen.add(row.token_hash);
+          out.push(token);
+        } else {
+          // 앱 비밀값이 바뀌었거나 값이 손상된 행은 풀 수 없으므로 폐기할 수도 없다. 버린다.
+          this.remove(row.token_hash);
+          removed = true;
+        }
+      }
+      if (!removed || out.length >= limit) return out;
     }
+  }
+
+  has(token: string): boolean {
+    return this.db.query("SELECT 1 FROM pending_revocations WHERE token_hash = ?").get(hashToken(token)) !== null;
+  }
+
+  isDue(token: string): boolean {
+    const now = this.now();
+    return this.db.query(
+      "SELECT 1 FROM pending_revocations WHERE token_hash = ? AND next_attempt_at <= ? AND expires_at > ?",
+    ).get(hashToken(token), now, now) !== null;
   }
 
   done(token: string): void {

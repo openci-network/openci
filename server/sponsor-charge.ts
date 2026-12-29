@@ -14,9 +14,9 @@ type FlowInfo = { runId: number; jobId: number | null; status: string; ran?: unk
 type FlowLookup = { find(runId: string, ghRun?: number): Promise<FlowInfo | null> };
 export type DispatchChargeSources = { market: () => Promise<Market>; lookup: () => Promise<FlowLookup>; order?: (id: number, listings?: ReadonlyMap<string, Listing>) => Promise<SponsorJob | null> };
 export type JitChargeSources = {
-  listings: () => Promise<ReadonlyMap<string, Listing>>;
-  runnerJob: (id: string, listings: ReadonlyMap<string, Listing>) => Promise<RunnerJob>;
-  runnerJobs: (listings: ReadonlyMap<string, Listing>) => Promise<RunnerJob[]>;
+  listings: (provider?: string) => Promise<ReadonlyMap<string, Listing>>;
+  runnerJob: (id: string, listings: ReadonlyMap<string, Listing>, provider?: string) => Promise<RunnerJob>;
+  runnerJobs: (listings: ReadonlyMap<string, Listing>, provider?: string) => Promise<RunnerJob[]>;
 };
 const NOT_FINAL = "the sponsor charge is not final yet";
 const PROVIDERS_UNREADABLE = "the provider listings could not be read";
@@ -33,7 +33,7 @@ export function amountVerdict(job: { start: number | null; end: number | null; p
 }
 type Candidate = {
   run_id: string; order_id: string | null; gh_run: number | null; gh_job: number | null;
-  ref_run: string | null; requested_at: number; finished_at: number;
+  ref_run: string | null; requested_at: number; finished_at: number; provider?: string;
 };
 type Track = { next: number; logged: boolean; done: boolean };
 type Outcome = "done" | "retry";
@@ -71,14 +71,25 @@ export class ChargeFill {
     this.prune(candidates);
     const due = this.due(candidates);
     if (!due.length) return;
-    let listings: ReadonlyMap<string, Listing> = new Map();
-    let listingsRead = true;
-    try {
-      listings = await sources.listings();
-    } catch {
-      listingsRead = false;
-    }
-    await this.run(due, (c, t) => this.jitOne(c, t, sources, listings, listingsRead));
+    const listingsByProvider = new Map<string, { listings: ReadonlyMap<string, Listing>; ok: boolean }>();
+    const readListings = async (provider?: string) => {
+      const key = provider ?? "";
+      const cached = listingsByProvider.get(key);
+      if (cached) return cached;
+      try {
+        const entry = { listings: await sources.listings(provider), ok: true };
+        listingsByProvider.set(key, entry);
+        return entry;
+      } catch {
+        const entry = { listings: new Map<string, Listing>(), ok: false };
+        listingsByProvider.set(key, entry);
+        return entry;
+      }
+    };
+    await this.run(due, async (c, t) => {
+      const { listings, ok } = await readListings(c.provider);
+      return this.jitOne(c, t, sources, listings, ok);
+    });
   }
 
   private async run(due: Candidate[], one: (c: Candidate, t: Track) => Promise<Outcome>): Promise<void> {
@@ -95,8 +106,8 @@ export class ChargeFill {
   }
 
   private candidates(kind: "dispatch" | "jit"): Candidate[] {
-    const lane = kind === "jit" ? "r.source = 'jit'" : "(r.source IS NULL OR r.source = 'job')";
-    return this.db.query<Candidate, [number]>(`SELECT o.run_id,o.order_id,o.gh_run,o.gh_job,o.ref_run,o.requested_at,o.finished_at
+    const lane = kind === "jit" ? "r.source = 'jit' AND o.backend = 'sponsor'" : "(r.source IS NULL OR r.source = 'job') AND o.backend = 'sponsor'";
+    return this.db.query<Candidate, [number]>(`SELECT o.run_id,o.order_id,o.gh_run,o.gh_job,o.ref_run,o.requested_at,o.finished_at,o.provider
       FROM sponsor_orders o CROSS JOIN runs r WHERE r.id=o.run_id
         AND o.requested_at IS NOT NULL AND o.finished_at IS NOT NULL AND o.charged_uusd IS NULL AND o.finished_at >= ? AND ${lane}
       ORDER BY o.finished_at, o.run_id`).all(this.now() - CHARGE_HORIZON_MS);
@@ -210,7 +221,7 @@ export class ChargeFill {
     let job: RunnerJob | null = null;
     if (c.order_id !== null) {
       try {
-        job = await sources.runnerJob(c.order_id, listings);
+        job = await sources.runnerJob(c.order_id, listings, c.provider);
       } catch (error) {
         return this.retry(c, track, error instanceof SponsorError && error.status === 404 ? "sponsor order not found" : "sponsor order could not be read");
       }
@@ -218,7 +229,7 @@ export class ChargeFill {
     } else {
       let list: RunnerJob[];
       try {
-        list = await sources.runnerJobs(listings);
+        list = await sources.runnerJobs(listings, c.provider);
       } catch {
         return this.retry(c, track, "sponsor order could not be read");
       }
@@ -245,7 +256,8 @@ export class ChargeFill {
         AND (order_id IS NULL OR order_id=?)
         AND NOT EXISTS (SELECT 1 FROM sponsor_orders o WHERE o.run_id<>sponsor_orders.run_id AND o.order_id=?)`)
       .run(charged, seller, jobId, c.run_id, jobId, jobId).changes;
-    if (changed === 1) {
+    // bun:sqlite 1.4.0 counts AFTER UPDATE trigger rows in .changes; run_id is primary key so > 0 means this order updated.
+    if (changed > 0) {
       this.log(jobId === null
         ? `charge fill ${c.run_id}: settled 0 uusd, no machine started`
         : `charge fill ${c.run_id}: filled ${charged} uusd from sponsor order ${jobId}`);

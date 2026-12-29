@@ -1,7 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { loadConfig } from "./config";
 import { openDb } from "./db";
-import { DUE_CHECKS_SQL, STAGE_CASE, Store } from "./store";
+import { JitStore } from "./jit";
+import { JitLedger } from "./jit-pump";
+import { DUE_CHECKS_SQL, PURGE_LOGS_SQL, STAGE_CASE, Store } from "./store";
 
 const loaded = loadConfig({
   OPENCI_ORIGIN: "https://openci.test", OPENCI_PUBLIC_REPOS: "1",
@@ -158,6 +160,12 @@ test("idle due checks stay empty and use the partial index instead of scanning s
       store.checkReported(run.id, "cancelled", h * 10 + k + 1, 0);
     }
   }
+  // JIT runs never report GitHub checks and must stay out of runs_checks_due so historical JIT runs never slow down dueChecks().
+  const jitWho = owner();
+  db.run(
+    "INSERT INTO runs(id, repo_id, repo, sha, user_id, status, created_at, gh_job_id, runner_label, source, gh_install) VALUES ('jit-no-check', ?, ?, ?, ?, 'passed', ?, 777001, 'openci-2vcpu', 'jit', 77)",
+    [jitWho.repo.id, jitWho.repo.full_name, "9".repeat(40), jitWho.userId, now()],
+  );
   expect(store.dueChecks(20)).toEqual([]);
 
   const index = db
@@ -166,7 +174,7 @@ test("idle due checks stay empty and use the partial index instead of scanning s
   expect(index?.sql).toMatch(/\bWHERE\b/i);
   expect(
     db.query<{ n: number }, []>(
-      `SELECT COUNT(*) n FROM runs INDEXED BY runs_checks_due WHERE runs.check_stage IS NULL OR runs.check_stage <> ${STAGE_CASE}`,
+      `SELECT COUNT(*) n FROM runs INDEXED BY runs_checks_due WHERE (runs.source IS NULL OR runs.source = 'plan') AND (runs.check_stage IS NULL OR runs.check_stage <> ${STAGE_CASE})`,
     ).get()!.n,
   ).toBe(0);
 
@@ -296,4 +304,56 @@ test("dueChecks keeps created_at/id order and returns at most the requested batc
 
   for (const [index, item] of first.entries()) store.checkReported(item.id, "queued", 100 + index, 0);
   expect(store.dueChecks(20).map((c) => c.id)).toEqual(expected.slice(20));
+});
+
+test("Store.purge uses runs_log_retention and JitLedger.startable uses automatic covering index on ou(user_id) without scanning users after ANALYZE", () => {
+  const { db, store, owner, enqueue, now } = fixture();
+  for (let i = 0; i < 40; i++) {
+    const who = owner();
+    const run = enqueue(who, `p-${i}`, i + 1);
+    db.run("UPDATE runs SET status = 'passed', finished_at = ?, log = 'ok' WHERE id = ?", [now() - 1000, run.id]);
+    db.run("INSERT INTO sponsor_orders(run_id, state, requested_at, finished_at, seconds) VALUES (?, 'closed', ?, ?, 10)", [run.id, now() - 2000, now() - 1000]);
+  }
+  let firstQueuedId = "";
+  for (let i = 0; i < 60; i++) {
+    const jitOwner = owner();
+    const openId = `jit-open-${i}`;
+    const queuedId = `jit-plan-${i}`;
+    if (i === 0) firstQueuedId = queuedId;
+    db.run(
+      "INSERT INTO runs(id, repo_id, repo, sha, user_id, status, created_at, gh_job_id, runner_label, source, gh_install) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, 'openci-2vcpu', 'jit', 77)",
+      [openId, jitOwner.repo.id, jitOwner.repo.full_name, sha(`jo-${i}`), jitOwner.userId, now() + i, 900000 + i],
+    );
+    db.run("INSERT INTO sponsor_orders(run_id, state, requested_at, reserved, pool) VALUES (?, 'running', ?, 100, 'free')", [openId, now() + i]);
+    db.run(
+      "INSERT INTO runs(id, repo_id, repo, sha, user_id, status, created_at, gh_job_id, runner_label, source, gh_install) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, 'openci-2vcpu', 'jit', 77)",
+      [queuedId, jitOwner.repo.id, jitOwner.repo.full_name, sha(`jq-${i}`), jitOwner.userId, now() + 1000 + i, 910000 + i],
+    );
+  }
+  db.exec("ANALYZE");
+
+  const purgePlan = db
+    .query<{ detail: string }, [number]>(`EXPLAIN QUERY PLAN ${PURGE_LOGS_SQL}`)
+    .all(now())
+    .map((r) => r.detail);
+  expect(purgePlan.some((d) => d.includes("USING INDEX runs_log_retention"))).toBe(true);
+  expect(purgePlan.join("\n")).not.toMatch(/\bSCAN runs\b/);
+
+  // Verify JitLedger.startable() works cleanly after ANALYZE and exercises the real production materialized CTE query plan.
+  const ledger = new JitLedger(db, store, new JitStore(db, store, settings, now), now);
+  expect(ledger.next()?.id).toBe(firstQueuedId);
+
+  const { sql: startableSql, queryParams } = ledger.startableQuery(
+    "r.runner_label NOT IN (SELECT value FROM json_each($full)) AND r.id NOT IN (SELECT value FROM json_each($seen)) AND +r.user_id NOT IN (SELECT value FROM json_each($busyAccounts)) AND r.gh_install NOT IN (SELECT value FROM json_each($resting))",
+    { full: "[]", seen: "[]", busyAccounts: "[]", resting: "[]" },
+    "free",
+  );
+  const startablePlan = db
+    .query<{ detail: string }, Record<string, string | number>>(`EXPLAIN QUERY PLAN ${startableSql}`)
+    .all(queryParams)
+    .map((r) => r.detail);
+  const planText = startablePlan.join("\n");
+  expect(planText).toContain("USING INDEX runs_status_created");
+  expect(planText).toContain("AUTOMATIC COVERING INDEX (user_id=?)");
+  expect(planText).not.toMatch(/\bSCAN users\b/);
 });

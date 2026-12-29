@@ -186,7 +186,7 @@ describe("generated pages", () => {
   test("nginx enforces HSTS and API rate limiting without blocking /internal/* behind Cloudflare", () => {
     const conf = read("deploy/nginx.conf");
     expect(conf).toMatch(/add_header\s+Strict-Transport-Security\s+"max-age=300"\s+always;/);
-    expect(conf).toMatch(/limit_req_zone\s+\$binary_remote_addr\s+zone=openci_api:10m\s+rate=600r\/m;/);
+    expect(conf).toMatch(/limit_req_zone\s+\$binary_remote_addr\s+zone=openci_api:20m\s+rate=1800r\/m;/);
     const apiBlock = conf.match(/location \^~ \/api\/ \{[\s\S]*?\n    \}/)?.[0] ?? "";
     expect(apiBlock).toContain("limit_req zone=openci_api");
     const internalBlock = conf.match(/location ~ \^\/internal\/\(claim\|heartbeat\|complete\|release\)\$ \{[\s\S]*?\n    \}/)?.[0] ?? "";

@@ -1,20 +1,25 @@
 import type { Database } from "bun:sqlite";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
-import { REPO_FULL_NAME, type Config } from "./config";
+import { DEFAULT_CACHE_TTL_MS, REPO_FULL_NAME, type Config } from "./config";
 import { ApiTokens, MAX_ACTIVE_TOKENS, MAX_TOKEN_NAME } from "./api-tokens";
-import { DuplicateCheckLeft, GitHubError, isValidRef, RefNotFoundError, RepoUnavailableError } from "./github";
+import { SingleflightCache } from "./cache";
+import { DuplicateCheckLeft, GitHubError, isValidRef, RefNotFoundError, RepoUnavailableError, type RunnerApps } from "./github";
+import { Metrics } from "./metrics";
+import { runPool } from "./provider";
 import { RateLimiter } from "./ratelimit";
-import { activity, closeReasonText, decorateRuns } from "./activity";
+import { activity, closeReasonText, decorateRuns, hasActiveSponsorRun, type Activity } from "./activity";
 import type { Capacity } from "./capacity";
-import { leaderboard } from "./credits";
-import { JitStore } from "./jit";
+import { leaderboard, syncDirtyBalances } from "./credits";
+import { JitStore, runnerName, tierJitLabels } from "./jit";
 import { LOCALES } from "./locales";
 import { PendingLogins } from "./oauth-pending";
 import { PendingRevocations } from "./revocations";
 import { Sessions, randomToken, type Session } from "./sessions";
 import { Store, toRepository, type AdoptNameResult, type WorkerOutcome } from "./store";
 import type { Account, GitHubApi, InstalledRepository, PullRequestSnapshot, Repository, RunnersApi } from "./types";
+import { isValidX25519PublicKey, sealForGuest } from "./vps-crypto";
+import { AccountPlans, VpsBootTokens, VpsNodes } from "./vps-store";
 
 // 세션마다 뒤에 무작위 값을 붙인 자기 쿠키를 쓴다. 늦게 온 응답이 다른 세션의 쿠키를 덮어쓰거나 지우지 못한다(#512).
 // 붙이지 않은 이름은 이전 버전이 준 쿠키다.
@@ -30,7 +35,7 @@ const DELIVERY_ID = /^[A-Za-z0-9-]{8,64}$/;
 const NEXT_PATH = new RegExp(`^(?:${LOCALES.map((locale) => locale.home).join("|")})app(?:/runs(?:/[a-zA-Z0-9_-]+)?)?/?$`);
 const PR_ACTIONS = new Set(["opened", "reopened", "synchronize", "ready_for_review"]);
 const WORKER_OUTCOMES = new Set<string>(["passed", "failed", "error"]);
-const REVOCATION_EVENTS = new Set(["installation", "installation_repositories", "repository"]);
+const REVOCATION_EVENTS = new Set(["installation", "installation_repositories", "repository", "github_app_authorization"]);
 const REPO_LOST_ACTIONS = new Set(["privatized", "deleted", "transferred"]);
 const RUNNER_REPO_LOST_ACTIONS = new Set(["deleted", "transferred"]);
 const SUBMIT_WINDOW_MS = 60_000;
@@ -47,6 +52,12 @@ const API_RUN_KEYS = ["repo", "sha", "branch", "command"];
 const TOKEN_ID = /^\/api\/tokens\/(\d{1,15})$/;
 // 틱 한 번이 이어서 폐기하는 수. 밀린 토큰이 많아도 종료(settle)가 오래 기다리지 않는다.
 const REVOKES_PER_TICK = 20;
+const REVOKE_CONCURRENCY = 5;
+const PUBLIC_CACHE_HEADERS = {
+  activity: { "cache-control": "public, max-age=3, s-maxage=5, stale-while-revalidate=10" },
+  credits: { "cache-control": "public, max-age=5, s-maxage=10, stale-while-revalidate=20" },
+  capacity: { "cache-control": "public, max-age=30, s-maxage=60, stale-while-revalidate=120" },
+} as const;
 const REVOKE_PENDING_MESSAGE =
   "GitHub token revocation is pending and will be retried; to remove access now, visit https://github.com/settings/applications";
 
@@ -56,6 +67,7 @@ export type AppDeps = {
   github: GitHubApi | null;
   runners?: RunnersApi | null;
   personalRunners?: RunnersApi | null;
+  runnerApps?: Pick<RunnerApps, "job" | "jitConfig" | "deleteRunner"> | null;
   now?: () => number;
   log?: (message: string) => void;
   capacity?: () => Promise<Capacity>;
@@ -179,6 +191,20 @@ export function createApp(deps: AppDeps) {
   const consentsByAccount = new RateLimiter(CONSENTS_PER_ACCOUNT, CONSENT_WINDOW_MS, now);
   const refusedByOwner = new RateLimiter(REFUSED_CONSENTS_PER_OWNER, CONSENT_WINDOW_MS, now);
   const wait = deps.wait ?? Bun.sleep;
+  const cacheTtl = config.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+  const activityCache = new SingleflightCache<string, Activity>(1, now);
+  const creditsCache = new SingleflightCache<string, ReturnType<typeof leaderboard>>(1, now);
+  const workerOnlineCache = new SingleflightCache<string, boolean>(1, now);
+  const reposCache = new SingleflightCache<string, Account[]>(2000, now);
+  const metrics = new Metrics();
+  metrics.registerCache("activity", activityCache);
+  metrics.registerCache("credits", creditsCache);
+  metrics.registerCache("worker_online", workerOnlineCache);
+  metrics.registerCache("github_accounts", reposCache);
+  const tokenCacheKey = (token: string) => createHash("sha256").update(token).digest("hex");
+  const accountPlans = new AccountPlans(deps.db, now);
+  const vpsNodes = new VpsNodes(deps.db, now);
+  const vpsBootTokens = new VpsBootTokens(deps.db, now);
   let workerSeen = 0;
   let syncing: Promise<void> | null = null;
   let syncAgain = false;
@@ -278,11 +304,58 @@ export function createApp(deps: AppDeps) {
     return found;
   }
 
-  function requireWorker(req: Request): void {
+  function requireWorkerToken(req: Request): void {
     const header = req.headers.get("authorization") ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     if (!token || !sameSecret(token, config.workerToken)) throw new HttpError(401, "Invalid worker token");
+  }
+
+  function requireWorker(req: Request): void {
+    requireWorkerToken(req);
     workerSeen = now();
+  }
+
+  function requireVpsAdmin(req: Request): void {
+    if (!config.vpsAdminToken) throw new HttpError(404, "Not found");
+    const header = req.headers.get("authorization") ?? "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    if (!token || !sameSecret(token, config.vpsAdminToken)) throw new HttpError(401, "Invalid VPS admin token");
+  }
+
+  function authenticateVpsNode(req: Request): { scopedNodeId: string | null } {
+    const nodeTokens = config.vpsNodeTokens;
+    const hasNodeTokens = nodeTokens !== undefined && nodeTokens.size > 0;
+    if (!hasNodeTokens && !config.vpsAgentToken) throw new HttpError(404, "Not found");
+    const header = req.headers.get("authorization") ?? "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    if (!token) throw new HttpError(401, "Invalid VPS agent token");
+    if (hasNodeTokens) {
+      let matchedNodeId: string | null = null;
+      for (const [id, secret] of nodeTokens!) {
+        if (sameSecret(token, secret)) matchedNodeId = id;
+      }
+      if (matchedNodeId !== null) return { scopedNodeId: matchedNodeId };
+    }
+    if (config.vpsAgentToken && sameSecret(token, config.vpsAgentToken)) {
+      return { scopedNodeId: null };
+    }
+    throw new HttpError(401, "Invalid VPS agent token");
+  }
+
+  function assertVpsNodeAuthorized(auth: { scopedNodeId: string | null }, nodeId: string): void {
+    if (auth.scopedNodeId !== null && auth.scopedNodeId !== nodeId) {
+      throw new HttpError(403, "VPS token is not authorized for this node");
+    }
+    if (auth.scopedNodeId === null && config.vpsNodeTokens?.has(nodeId)) {
+      throw new HttpError(403, "VPS node requires its dedicated token");
+    }
+  }
+
+  // 비공개 전환된 저장소의 기존 공개 활동 기록(public_until·not_public)을 즉시 철회한다. JIT 실행 자체는 취소하지 않는다.
+  // 저장소 단위 stale flag(repos.is_private)를 두지 않아, publicized 뒤 늦은 privatized/queued 가 새 공개 실행을 영구 숨기지 않는다(B1).
+  function markRepoPrivate(repoId: number): void {
+    deps.db.query("UPDATE runs SET is_private = 1 WHERE repo_id = ?").run(repoId);
+    deps.db.query("UPDATE sponsor_orders SET public_until = 0, not_public = 1 WHERE run_id IN (SELECT id FROM runs WHERE repo_id = ?)").run(repoId);
   }
 
   function kick(): void {
@@ -370,20 +443,36 @@ export function createApp(deps: AppDeps) {
     if (!github || revoking) return;
     const gh = github;
     revoking = (async () => {
-      for (let tried = 0; tried < REVOKES_PER_TICK; tried++) {
-        const token = revocations.next();
-        if (token === undefined) return;
+      const batch = revocations.due(REVOKES_PER_TICK);
+      if (batch.length === 0) return;
+      const attempt = async (token: string): Promise<boolean> => {
+        // 선조회 배치 대기 중 재로그인·지연 재등록·만료된 토큰은 폐기하지 않는다.
+        if (!revocations.isDue(token)) return true;
         try {
           await revokeOnGitHub(gh, token);
         } catch (error) {
           revocations.failed(token);
           log(`revoke retry failed: ${describeRevokeError(error)}`);
           // 응답이 아예 없으면 나머지도 제한 시간까지 기다리게 된다. 다음 틱에 이어서 한다.
-          if (!(error instanceof GitHubError && error.status !== undefined)) return;
-          continue;
+          if (!(error instanceof GitHubError && error.status !== undefined)) return false;
+          return true;
         }
         revocations.done(token);
-      }
+        return true;
+      };
+      // 첫 토큰으로 GitHub 도달 가능 여부를 확인한 뒤 나머지를 병렬 처리한다. 장애 시 한 번만 묻고 끝낸다.
+      if (!await attempt(batch[0]!)) return;
+      let stopped = false;
+      const failures = await runPool(batch.slice(1), REVOKE_CONCURRENCY, async (token) => {
+        if (stopped) return;
+        try {
+          if (!await attempt(token)) stopped = true;
+        } catch (error) {
+          stopped = true;
+          throw error;
+        }
+      });
+      if (failures.length) throw failures[0];
     })().catch(() => {
       // DB 오류. 행은 남아 있으므로 다음 틱이 다시 시도한다.
       log("revoke retry stopped: database error");
@@ -407,7 +496,11 @@ export function createApp(deps: AppDeps) {
     store.expireLeases();
     store.endCheckRuns();
     store.purge();
-    sessions.sweep((token) => revocations.add(token, 0));
+    syncDirtyBalances(deps.db);
+    sessions.sweep((token) => {
+      reposCache.invalidate(tokenCacheKey(token));
+      revocations.add(token, 0);
+    });
     userSubmits.sweep();
     repoSubmits.sweep();
     apiRequests.sweep();
@@ -524,7 +617,7 @@ export function createApp(deps: AppDeps) {
   function accountViews(accounts: Account[], userId: number) {
     const settings = (login: string, org: boolean, id: number) =>
       `https://github.com/${org ? `organizations/${login}/` : ""}settings/installations/${id}`;
-    const installs = new Map(jit.installs(userId).map((install) => [install.org.toLowerCase(), install]));
+    const installs = new Map(jit.installs(userId, accounts.map((account) => account.login)).map((install) => [install.org.toLowerCase(), install]));
     const view = (login: string, org: boolean, app: Account | null) => {
       const runners = installs.get(login.toLowerCase());
       return {
@@ -616,16 +709,18 @@ export function createApp(deps: AppDeps) {
       await discardLoginToken(login.token);
       return fail("failed");
     }
+    let retired: string[] = [];
     const created = deps.db.transaction(() => {
       const made = sessions.create(store.upsertUser(email, login.githubId), email, login.token, flight.browsers[0]);
       // 같은 토큰이 폐기를 기다리고 있었다면 이제 이 세션이 쓴다. 재시도가 살아 있는 세션을 끊지 않게 한다.
       if (made) {
         revocations.done(login.token);
         // 이 브라우저의 쿠키가 새 세션으로 바뀌므로 이전 세션은 여기서 끝낸다(#512). 다른 기기의 세션은 그대로 둔다.
-        releaseTokens(sessions.endBrowser({ sids: [...sidCookies(req).values()], browsers: flight.browsers, keep: made.sid }), 0);
+        retired = releaseTokens(sessions.endBrowser({ sids: [...sidCookies(req).values()], browsers: flight.browsers, keep: made.sid }), 0);
       }
       return made;
     }).immediate();
+    for (const token of retired) reposCache.invalidate(tokenCacheKey(token));
     if (!created) {
       await discardLoginToken(login.token);
       return fail("busy");
@@ -641,7 +736,7 @@ export function createApp(deps: AppDeps) {
       ready: github !== null,
       loggedIn: !!found,
       workerOnline: config.sponsorOnly
-        ? activity(deps.db, now()).runningNow > 0
+        ? workerOnlineCache.getSync("online", cacheTtl.workerOnline, () => hasActiveSponsorRun(deps.db, now()))
         : workerSeen > 0 && now() - workerSeen < WORKER_ONLINE_MS,
       publicRepos: config.publicRepos,
       paused: paused(),
@@ -665,6 +760,7 @@ export function createApp(deps: AppDeps) {
     // 보관과 삭제는 함께 커밋되거나 함께 취소된다. 토큰이 어디에도 없는 순간이 없다.
     // 쿠키의 세션이 이미 끝났어도, 다시 로그인한 응답이 아직 닿지 않은 이 브라우저의 새 세션이 있으면 함께 끝낸다(#512).
     const unused = deps.db.transaction(() => releaseTokens(sessions.endBrowser({ sids: [...sidCookies(req).values()], browsers: browserIds(req) }))).immediate();
+    for (const token of unused) reposCache.invalidate(tokenCacheKey(token));
     replaceLogins(browserIds(req));
     const revoked = !(await Promise.all(unused.map((token) => revokeStored(token)))).includes(false);
     const body = revoked ? { ok: true } : { ok: true, revocation: "pending", message: REVOKE_PENDING_MESSAGE };
@@ -679,6 +775,7 @@ export function createApp(deps: AppDeps) {
       store.deleteUser(session.userId);
       return releaseTokens(held);
     }).immediate();
+    for (const token of tokens) reposCache.invalidate(tokenCacheKey(token));
     replaceLogins(browserIds(req));
     // 폐기를 모두 바로 시작한다. 하나씩 기다리면 그 사이 같은 토큰으로 로그인한 세션의 토큰을 폐기할 수 있다.
     const pending = (await Promise.all(tokens.map((token) => revokeStored(token)))).includes(false);
@@ -689,9 +786,11 @@ export function createApp(deps: AppDeps) {
 
   async function listRepos(req: Request): Promise<Response> {
     const { session } = requireSession(req, false);
-    const accounts = await viaGitHub(api().accounts(session.token));
+    const accounts = await viaGitHub(
+      reposCache.getOrLoad(tokenCacheKey(session.token), cacheTtl.repos, () => api().accounts(session.token)),
+    );
     const enabled = store.enabledRepoIds();
-    const installs = new Map(jit.installs(session.userId).map((install) => [install.org.toLowerCase(), install.id]));
+    const installs = new Map(jit.installs(session.userId, accounts.map((a) => a.login)).map((install) => [install.org.toLowerCase(), install.id]));
     const allowed = (repo: Repository) => {
       const install = installs.get(repo.fullName.split("/")[0]!.toLowerCase());
       return jit.hasConsent(repo.id) || install !== undefined && jit.allowsPrivate(repo.id, install);
@@ -905,17 +1004,39 @@ export function createApp(deps: AppDeps) {
     return receive(
       req,
       verify,
-      (event) => event === "workflow_job" || event === "installation" || (!personal && (event === "repository" || event === "installation_repositories")),
+      (event) => event === "workflow_job" || event === "installation" || event === "repository" || event === "installation_repositories",
       (event, payload, delivery) => {
-        if (event === "installation") return applyOnce(delivery, () => jit.installation(payload, personal));
-        if (event === "workflow_job") return applyOnce(delivery, () => jit.webhook(payload, delivery, personal));
+        const targetApp = personal ? personalRunners : runners;
+        if (event === "installation") {
+          const body = isObject(payload) ? payload : {};
+          const inst = isObject(body.installation) ? body.installation : {};
+          // 서명 검증된 삭제/정지/권한변경/정지해제 웹훅이면 DB 커밋 실패 여부와 무관하게 인메모리 설치 토큰 캐시를 즉시 무효화한다.
+          if ((body.action === "deleted" || body.action === "suspend" || body.action === "unsuspend" || body.action === "new_permissions_accepted") && isPositiveInt(inst.id)) {
+            if (targetApp && "invalidateInstallation" in targetApp && typeof targetApp.invalidateInstallation === "function") {
+              (targetApp.invalidateInstallation as (id: number) => void)(inst.id);
+            }
+          }
+          return applyOnce(delivery, () => jit.installation(payload, personal));
+        }
+        if (event === "workflow_job") {
+          const isPrivJob = isObject(payload) && isObject(payload.repository) && payload.repository.private === true;
+          const res = applyOnce(delivery, () => jit.webhook(payload, delivery, personal));
+          if (isPrivJob) activityCache.clear();
+          return res;
+        }
+        // DB 커밋 실패와 무관하게 서명된 저장소 제거/삭제 웹훅에 해당하는 토큰 캐시를 applyOnce 이전에 무효화한다.
+        const parsedLoss = parseRunnerRepoLoss(event, payload);
+        if (parsedLoss && parsedLoss.installationId !== null && targetApp && "invalidateRepo" in targetApp && typeof targetApp.invalidateRepo === "function") {
+          const invRepo = targetApp.invalidateRepo.bind(targetApp) as (installationId: number, repoId: number) => void;
+          for (const repo of parsedLoss.affected) invRepo(parsedLoss.installationId, repo.id);
+        }
         let targets: { installationId: number; repoId: number; fullName: string }[] = [];
         const result = applyOnce(delivery, () => {
-          const handled = handleRunnerRepoLoss(event, payload);
+          const handled = handleRunnerRepoLoss(parsedLoss, personal);
           targets = handled.targets;
           return handled.result;
         });
-        if (runners && "removeRepoFromGroup" in runners && typeof runners.removeRepoFromGroup === "function") {
+        if (!personal && runners && "removeRepoFromGroup" in runners && typeof runners.removeRepoFromGroup === "function") {
           const remove = runners.removeRepoFromGroup.bind(runners) as (target: { installationId: number; repoId: number; fullName: string }) => Promise<void>;
           for (const target of targets) {
             const task = remove(target)
@@ -929,32 +1050,73 @@ export function createApp(deps: AppDeps) {
     );
   }
 
-  function handleRunnerRepoLoss(event: string, payload: unknown): { result: Json; targets: { installationId: number; repoId: number; fullName: string }[] } {
+  function parseRunnerRepoLoss(event: string, payload: unknown): {
+    kind: "removed" | "privatized" | "publicized";
+    installationId: number | null;
+    repoId?: number;
+    affected: { id: number; fullName: string | null }[];
+  } | null {
     const body = isObject(payload) ? payload : {};
     const installation = isObject(body.installation) ? body.installation : {};
     const installationId = isPositiveInt(installation.id) ? installation.id : null;
     const affected: { id: number; fullName: string | null }[] = [];
+    if (event === "repository" && String(body.action) === "privatized" && isObject(body.repository) && isPositiveInt(body.repository.id)) {
+      return { kind: "privatized", installationId, repoId: body.repository.id, affected };
+    }
+    if (event === "repository" && String(body.action) === "publicized" && isObject(body.repository) && isPositiveInt(body.repository.id)) {
+      return { kind: "publicized", installationId, repoId: body.repository.id, affected };
+    }
     if (event === "repository" && RUNNER_REPO_LOST_ACTIONS.has(String(body.action)) && isObject(body.repository) && isPositiveInt(body.repository.id)) {
       const fullName = typeof body.repository.full_name === "string" && REPO_FULL_NAME.test(body.repository.full_name) ? body.repository.full_name : null;
       affected.push({ id: body.repository.id, fullName });
-    } else if (event === "installation_repositories" && body.action === "removed" && Array.isArray(body.repositories_removed)) {
+      return { kind: "removed", installationId, affected };
+    }
+    if (event === "installation_repositories" && body.action === "removed" && Array.isArray(body.repositories_removed)) {
       for (const item of body.repositories_removed) {
         if (isObject(item) && isPositiveInt(item.id)) {
           const fullName = typeof item.full_name === "string" && REPO_FULL_NAME.test(item.full_name) ? item.full_name : null;
           affected.push({ id: item.id, fullName });
         }
       }
-    } else {
-      return { result: { ignored: "action" }, targets: [] };
+      return { kind: "removed", installationId, affected };
     }
+    return null;
+  }
+
+  function handleRunnerRepoLoss(parsed: ReturnType<typeof parseRunnerRepoLoss>, personal = false): {
+    result: Json;
+    targets: { installationId: number; repoId: number; fullName: string }[];
+  } {
+    if (!parsed) return { result: { ignored: "action" }, targets: [] };
+    if (parsed.kind === "privatized" && parsed.repoId !== undefined) {
+      reposCache.clear();
+      activityCache.clear();
+      markRepoPrivate(parsed.repoId);
+      return { result: { privatized: true }, targets: [] };
+    }
+    if (parsed.kind === "publicized" && parsed.repoId !== undefined) {
+      reposCache.clear();
+      activityCache.clear();
+      return { result: { publicized: true }, targets: [] };
+    }
+    const { installationId, affected } = parsed;
     const reason = "The repository is no longer available to OpenCI Runners.";
     const targets: { installationId: number; repoId: number; fullName: string }[] = [];
+    const personalFlag = personal ? 1 : 0;
     for (const repo of affected) {
-      const active = deps.db
-        .query<{ id: string }, [number]>("SELECT id FROM runs WHERE source = 'jit' AND gh_personal = 0 AND status IN ('queued', 'running') AND repo_id = ?")
-        .all(repo.id);
-      for (const run of active) jit.close(run.id, "cancelled", reason);
-      if (installationId !== null && repo.fullName) {
+      const active = installationId !== null
+        ? deps.db
+            .query<{ id: string; status: string }, [number, number, number]>(
+              "SELECT id, status FROM runs WHERE source = 'jit' AND gh_personal = ? AND status IN ('queued', 'running') AND repo_id = ? AND gh_install = ?",
+            )
+            .all(personalFlag, repo.id, installationId)
+        : deps.db
+            .query<{ id: string; status: string }, [number, number]>(
+              "SELECT id, status FROM runs WHERE source = 'jit' AND gh_personal = ? AND status IN ('queued', 'running') AND repo_id = ?",
+            )
+            .all(personalFlag, repo.id);
+      for (const run of active) jit.close(run.id, "cancelled", reason, run.status === "queued" ? "unstarted" : null);
+      if (installationId !== null && !personal && repo.fullName) {
         targets.push({ installationId, repoId: repo.id, fullName: repo.fullName });
       }
     }
@@ -1012,15 +1174,38 @@ export function createApp(deps: AppDeps) {
   // 서명된 설치 철회·저장소 비공개/삭제 이벤트: 활성화를 풀고 진행 중 run 을 취소한다.
   function handleRevocation(event: string, payload: unknown): Json {
     const body = isObject(payload) ? payload : {};
+    const action = String(body.action ?? "");
     const installation = isObject(body.installation) ? body.installation : {};
     const repository = isObject(body.repository) ? body.repository : {};
-    if (event === "installation" && (body.action === "deleted" || body.action === "suspend") && isPositiveInt(installation.id)) {
+    if (event === "installation" && (action === "deleted" || action === "suspend") && isPositiveInt(installation.id)) {
+      reposCache.clear();
+      activityCache.clear();
       store.disableInstallation(installation.id);
-    } else if (event === "installation_repositories" && body.action === "removed" && Array.isArray(body.repositories_removed)) {
+    } else if (event === "installation_repositories" && action === "removed" && Array.isArray(body.repositories_removed)) {
+      reposCache.clear();
+      activityCache.clear();
       store.disableRepos(body.repositories_removed.flatMap((item) => (isObject(item) && isPositiveInt(item.id) ? [item.id] : [])));
-    } else if (event === "repository" && REPO_LOST_ACTIONS.has(String(body.action)) && isPositiveInt(repository.id)) {
-      store.disableRepos([repository.id], body.action === "privatized");
+    } else if (event === "repository" && REPO_LOST_ACTIONS.has(action) && isPositiveInt(repository.id)) {
+      reposCache.clear();
+      activityCache.clear();
+      if (action === "privatized") markRepoPrivate(repository.id);
+      store.disableRepos([repository.id], action === "privatized");
+    } else if (event === "repository" && action === "publicized" && isPositiveInt(repository.id)) {
+      reposCache.clear();
+      activityCache.clear();
+      return { publicized: true };
+    } else if (event === "github_app_authorization" && action === "revoked") {
+      reposCache.clear();
+      return { revoked: true };
     } else {
+      // 설치 생성·정지해제·권한변경·저장소 추가/공개/이름변경 시 /api/repos 캐시가 최대 45초 낡아 보이지 않도록 즉시 비운다.
+      if (
+        (event === "installation" && (action === "created" || action === "unsuspend" || action === "new_permissions_accepted"))
+        || (event === "installation_repositories" && action === "added")
+        || (event === "repository" && (action === "publicized" || action === "renamed"))
+      ) {
+        reposCache.clear();
+      }
       return { ignored: "action" };
     }
     return { disabled: true };
@@ -1209,19 +1394,231 @@ export function createApp(deps: AppDeps) {
     return { id, lease };
   }
 
+  // VPS 일회용 MicroVM 부팅 후 virtio-vsock 중계로 호출되는 지연 암호화 부트스트랩.
+  // boot_token을 DB에서 원자적으로 1회 소비한 뒤 이 시점에 GitHub jitConfig를 발급하고, 게스트 임시 X25519 공개키로 암호화해 반환한다.
+  async function vpsBootstrap(req: Request): Promise<Response> {
+    const auth = authenticateVpsNode(req);
+    requireRunning();
+    if (!deps.runnerApps) throw new HttpError(503, "Runner apps are not configured");
+    const body = await readJson(req, 4096, ["nodeId", "bootToken", "pubkey"]);
+    const { nodeId, bootToken, pubkey } = body;
+    if (typeof nodeId !== "string" || !nodeId.length || nodeId.length > 64) throw new HttpError(400, "Invalid nodeId");
+    assertVpsNodeAuthorized(auth, nodeId);
+    if (typeof bootToken !== "string" || !bootToken.length) throw new HttpError(400, "Invalid bootToken");
+    if (!isValidX25519PublicKey(pubkey)) throw new HttpError(400, "Invalid X25519 pubkey");
+
+    const consumed = vpsBootTokens.consumeAtomic(bootToken, nodeId);
+    if (!consumed.ok) {
+      throw new HttpError(consumed.reason === "reused" || consumed.reason === "expired" ? 410 : 401, `Boot token ${consumed.reason}`);
+    }
+    const row = deps.db.query<{
+      id: string;
+      repo: string;
+      repo_id: number;
+      status: string;
+      runner_label: string | null;
+      gh_install: number | null;
+      gh_personal: number;
+      gh_job_id: number | null;
+      run_is_private: number;
+      backend: string;
+      vps_node: string | null;
+      finished_at: number | null;
+    }, [string]>(
+      `SELECT r.id, r.repo, r.repo_id, r.status, r.runner_label, r.gh_install, r.gh_personal, r.gh_job_id,
+              r.is_private AS run_is_private,
+              o.backend, o.vps_node, o.finished_at
+       FROM runs r JOIN sponsor_orders o ON o.run_id = r.id
+       WHERE r.id = ? AND r.source = 'jit'`,
+    ).get(consumed.runId);
+    if (!row || row.status !== "queued" || row.backend !== "vps" || row.vps_node !== nodeId || row.finished_at !== null || row.gh_install === null || row.gh_job_id === null || !row.runner_label) {
+      throw new HttpError(409, "Run is no longer eligible for bootstrap");
+    }
+    // 비공개 저장소는 관리자 private_ok 동의 없이 러너를 발급하지 않는다(C-4/B2).
+    if (row.run_is_private === 1 && !jit.allowsPrivate(row.repo_id, row.gh_install)) {
+      throw new HttpError(403, "Private repository consent is required");
+    }
+    const target = { installationId: row.gh_install, repoId: row.repo_id, fullName: row.repo, personal: row.gh_personal === 1 };
+    // 웹훅 미도착/개인 계정 설치에서도 실시간 GitHub 저장소 가시성과 job 상태를 직접 확인한다(B2).
+    let flow: Awaited<ReturnType<RunnerApps["job"]>>;
+    try {
+      flow = await deps.runnerApps.job(target, row.gh_job_id);
+    } catch (error) {
+      if (error instanceof RepoUnavailableError) throw new HttpError(409, "Repository is unavailable to OpenCI Runners");
+      log(`vps bootstrap GitHub job check failed for ${row.id}: ${error instanceof Error ? error.message : String(error)}`);
+      throw new HttpError(502, "Failed to verify repository visibility on GitHub");
+    }
+    if (!flow || flow.status !== "queued") {
+      throw new HttpError(409, "Run is no longer queued on GitHub");
+    }
+    const livePrivate = flow.private === true;
+    if (livePrivate) {
+      // GitHub 실시간 조회가 비공개임을 확인했으므로 해당 저장소의 기존 공개 활동까지 함께 철회한다(B7-rem).
+      markRepoPrivate(row.repo_id);
+      activityCache.clear();
+    }
+    // runnerApps.job() 대기 도중 privatized 웹훅이나 run 취소가 도착했는지 민팅 전에 재확인한다.
+    const beforeMint = deps.db.query<{ status: string; finished_at: number | null; run_is_private: number }, [string]>(
+      `SELECT r.status, o.finished_at, r.is_private AS run_is_private
+       FROM runs r JOIN sponsor_orders o ON o.run_id = r.id WHERE r.id = ?`,
+    ).get(row.id);
+    if (!beforeMint || beforeMint.status !== "queued" || beforeMint.finished_at !== null) {
+      throw new HttpError(409, "Run is no longer eligible for bootstrap");
+    }
+    if ((beforeMint.run_is_private === 1 || livePrivate) && !jit.allowsPrivate(row.repo_id, row.gh_install)) {
+      throw new HttpError(403, "Private repository consent is required");
+    }
+    let made: { runnerId: number; encoded: string };
+    try {
+      made = await deps.runnerApps.jitConfig(target, runnerName(row.id), tierJitLabels(row.runner_label));
+    } catch (error) {
+      if (error instanceof RepoUnavailableError) throw new HttpError(409, "Repository is unavailable to OpenCI Runners");
+      log(`vps bootstrap jitConfig failed for ${row.id}: ${error instanceof Error ? error.message : String(error)}`);
+      throw new HttpError(502, "Failed to mint runner configuration");
+    }
+    deps.db.query("UPDATE sponsor_orders SET gh_runner = ? WHERE run_id = ? AND (finished_at IS NULL OR gh_runner IS NULL)").run(made.runnerId, row.id);
+    const cleanupMintedRunner = async () => {
+      let deleted = false;
+      try {
+        await deps.runnerApps!.deleteRunner(target, made.runnerId);
+        deleted = true;
+      } catch (error) {
+        if (error instanceof RepoUnavailableError) deleted = true;
+        else log(`vps bootstrap runner cleanup for ${row.id} pending: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      // Only clear gh_runner once deleted (or repo gone); otherwise leave gh_runner set so JitPump.cleanupClosed retries.
+      if (deleted) deps.db.query("UPDATE sponsor_orders SET gh_runner = NULL WHERE run_id = ?").run(row.id);
+    };
+    const after = deps.db.query<{ status: string; repo_id: number; runner_label: string | null; vps_node: string | null; finished_at: number | null; run_is_private: number }, [string]>(
+      `SELECT r.status, r.repo_id, r.runner_label, o.vps_node, o.finished_at, r.is_private AS run_is_private
+       FROM runs r JOIN sponsor_orders o ON o.run_id = r.id WHERE r.id = ?`,
+    ).get(row.id);
+    const lostConsent = after !== null && (after.run_is_private === 1 || livePrivate) && !jit.allowsPrivate(row.repo_id, row.gh_install);
+    if (paused() || !after || after.status !== "queued" || after.finished_at !== null || after.repo_id !== row.repo_id || after.runner_label !== row.runner_label || after.vps_node !== nodeId || lostConsent) {
+      await cleanupMintedRunner();
+      throw new HttpError(lostConsent ? 403 : 409, lostConsent ? "Private repository consent is required" : "Run was closed while minting runner configuration");
+    }
+    let envelope: ReturnType<typeof sealForGuest>;
+    try {
+      envelope = sealForGuest(pubkey, made.encoded, { runId: row.id, nodeId, tokenHash: consumed.tokenHash });
+    } catch (error) {
+      await cleanupMintedRunner();
+      log(`vps bootstrap seal failed for ${row.id}: ${error instanceof Error ? error.message : String(error)}`);
+      throw new HttpError(400, "Failed to seal runner configuration for guest public key");
+    }
+    return respond(200, { runId: row.id, nodeId, tokenHash: consumed.tokenHash, envelope });
+  }
+
+  async function upsertVpsNode(req: Request): Promise<Response> {
+    requireVpsAdmin(req);
+    const body = await readObject(req, 4096);
+    if (typeof body.id !== "string" || typeof body.url !== "string") {
+      throw new HttpError(400, "id and url must be strings");
+    }
+    if (typeof body.totalVcpu !== "number" || typeof body.totalMemGib !== "number") {
+      throw new HttpError(400, "totalVcpu and totalMemGib must be numbers");
+    }
+    if (body.reservedMemGib !== undefined && typeof body.reservedMemGib !== "number") {
+      throw new HttpError(400, "reservedMemGib must be a number");
+    }
+    if (body.enabled !== undefined && typeof body.enabled !== "boolean") {
+      throw new HttpError(400, "enabled must be a boolean");
+    }
+    if (body.swapOff !== undefined && typeof body.swapOff !== "boolean") {
+      throw new HttpError(400, "swapOff must be a boolean");
+    }
+    try {
+      const node = vpsNodes.upsert({
+        id: body.id,
+        url: body.url,
+        totalVcpu: body.totalVcpu,
+        totalMemGib: body.totalMemGib,
+        ...(body.reservedMemGib !== undefined ? { reservedMemGib: body.reservedMemGib } : {}),
+        ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+        ...(body.swapOff !== undefined ? { swapOff: body.swapOff } : {}),
+      });
+      return respond(200, { node });
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : "Invalid VPS node");
+    }
+  }
+
+  async function vpsNodeHeartbeat(req: Request, nodeId: string): Promise<Response> {
+    const auth = authenticateVpsNode(req);
+    assertVpsNodeAuthorized(auth, nodeId);
+    const body = await readObject(req, 2048);
+    if (typeof body.swapOff !== "boolean") throw new HttpError(400, "swapOff must be a boolean");
+    if (body.totalVcpu !== undefined && typeof body.totalVcpu !== "number") throw new HttpError(400, "totalVcpu must be a number");
+    if (body.totalMemGib !== undefined && typeof body.totalMemGib !== "number") throw new HttpError(400, "totalMemGib must be a number");
+    if (body.reservedMemGib !== undefined && typeof body.reservedMemGib !== "number") throw new HttpError(400, "reservedMemGib must be a number");
+    let ok: boolean;
+    try {
+      ok = vpsNodes.recordHeartbeat(nodeId, {
+        swapOff: body.swapOff,
+        ...(body.totalVcpu !== undefined ? { totalVcpu: body.totalVcpu } : {}),
+        ...(body.totalMemGib !== undefined ? { totalMemGib: body.totalMemGib } : {}),
+        ...(body.reservedMemGib !== undefined ? { reservedMemGib: body.reservedMemGib } : {}),
+      });
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : "Invalid heartbeat payload");
+    }
+    if (!ok) throw new HttpError(404, "VPS node not found");
+    return respond(200, { ok: true });
+  }
+
+  async function setPlan(req: Request, userIdRaw: string): Promise<Response> {
+    requireVpsAdmin(req);
+    const userId = Number(userIdRaw);
+    const body = await readObject(req, 2048);
+    if (body.tier !== "free" && body.tier !== "paid") {
+      throw new HttpError(400, "tier must be free or paid");
+    }
+    if (body.repoConcurrency !== undefined && typeof body.repoConcurrency !== "number") {
+      throw new HttpError(400, "repoConcurrency must be a number");
+    }
+    if (body.maxTimeoutSec !== undefined && typeof body.maxTimeoutSec !== "number") {
+      throw new HttpError(400, "maxTimeoutSec must be a number");
+    }
+    if (body.dailyBudgetUusd !== undefined && body.dailyBudgetUusd !== null && typeof body.dailyBudgetUusd !== "number") {
+      throw new HttpError(400, "dailyBudgetUusd must be null or a number");
+    }
+    if (body.rateUusdPerSec !== undefined && typeof body.rateUusdPerSec !== "number") {
+      throw new HttpError(400, "rateUusdPerSec must be a number");
+    }
+    try {
+      const plan = accountPlans.set(userId, {
+        tier: body.tier,
+        ...(body.repoConcurrency !== undefined ? { repoConcurrency: body.repoConcurrency } : {}),
+        ...(body.maxTimeoutSec !== undefined ? { maxTimeoutSec: body.maxTimeoutSec } : {}),
+        ...(body.dailyBudgetUusd !== undefined ? { dailyBudgetUusd: body.dailyBudgetUusd } : {}),
+        ...(body.rateUusdPerSec !== undefined ? { rateUusdPerSec: body.rateUusdPerSec } : {}),
+      });
+      return respond(200, { plan });
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : "Invalid plan");
+    }
+  }
+
   async function route(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
     switch (`${req.method} ${path}`) {
       case "GET /healthz":
         return respond(200, { ok: true });
+      case "GET /internal/metrics": {
+        requireWorkerToken(req);
+        return new Response(metrics.render(deps.db, now()), {
+          status: 200,
+          headers: { ...SECURITY_HEADERS, "content-type": "text/plain; version=0.0.4; charset=utf-8" },
+        });
+      }
       case "GET /api/activity":
-        return respond(200, activity(deps.db, now()));
+        return respond(200, activityCache.getSync("activity", cacheTtl.activity, () => activity(deps.db, now())), PUBLIC_CACHE_HEADERS.activity);
       case "GET /api/credits":
-        return respond(200, leaderboard(deps.db, store.credits));
+        return respond(200, creditsCache.getSync("credits", cacheTtl.credits, () => leaderboard(deps.db, store.credits)), PUBLIC_CACHE_HEADERS.credits);
       case "GET /api/capacity":
         if (!deps.capacity) return respond(503, { error: "Capacity unavailable" });
-        return respond(200, await deps.capacity().catch(() => { throw new HttpError(502, "Capacity unavailable"); }));
+        return respond(200, await deps.capacity().catch(() => { throw new HttpError(502, "Capacity unavailable"); }), PUBLIC_CACHE_HEADERS.capacity);
       case "GET /auth/github":
         return authStart(req, url);
       case "GET /auth/callback":
@@ -1252,7 +1649,22 @@ export function createApp(deps: AppDeps) {
         return webhook(req);
       case "POST /webhooks/runners":
         return runnersWebhook(req);
+      case "POST /internal/vps/bootstrap":
+        return vpsBootstrap(req);
+      case "GET /internal/vps/nodes":
+        requireVpsAdmin(req);
+        return respond(200, { nodes: vpsNodes.list() });
+      case "POST /internal/vps/nodes":
+        return upsertVpsNode(req);
     }
+    const vpsHbMatch = req.method === "POST" ? /^\/internal\/vps\/nodes\/([a-z0-9][a-z0-9._-]{0,63})\/heartbeat$/.exec(path) : null;
+    if (vpsHbMatch) return vpsNodeHeartbeat(req, vpsHbMatch[1]!);
+    const planMatch = /^\/internal\/plans\/(\d{1,15})$/.exec(path);
+    if (planMatch && req.method === "GET") {
+      requireVpsAdmin(req);
+      return respond(200, { plan: accountPlans.get(Number(planMatch[1]!)) });
+    }
+    if (planMatch && req.method === "PUT") return setPlan(req, planMatch[1]!);
     const runMatch = req.method === "GET" ? /^\/api\/runs\/([^/]+)$/.exec(path) : null;
     if (runMatch) {
       const auth = bearer(req);
@@ -1265,17 +1677,66 @@ export function createApp(deps: AppDeps) {
     throw new HttpError(404, "Not found");
   }
 
+  const KNOWN_ROUTES = new Set([
+    "GET /healthz",
+    "GET /internal/metrics",
+    "GET /api/activity",
+    "GET /api/credits",
+    "GET /api/capacity",
+    "GET /auth/github",
+    "GET /auth/callback",
+    "GET /api/me",
+    "POST /api/logout",
+    "POST /api/delete-account",
+    "GET /api/repos",
+    "POST /api/repos",
+    "POST /api/private-runs",
+    "GET /api/runs",
+    "POST /api/runs",
+    "GET /api/tokens",
+    "POST /api/tokens",
+    "POST /webhooks/github",
+    "POST /webhooks/runners",
+    "POST /internal/claim",
+    "POST /internal/heartbeat",
+    "POST /internal/complete",
+    "POST /internal/release",
+    "POST /internal/vps/bootstrap",
+    "GET /internal/vps/nodes",
+    "POST /internal/vps/nodes",
+  ]);
+
+  function metricRoute(method: string, path: string): string {
+    const exact = `${method} ${path}`;
+    if (KNOWN_ROUTES.has(exact)) return exact;
+    if (method === "POST" && /^\/internal\/vps\/nodes\/[a-z0-9][a-z0-9._-]{0,63}\/heartbeat$/.test(path)) {
+      return "POST /internal/vps/nodes/:id/heartbeat";
+    }
+    if ((method === "GET" || method === "PUT") && /^\/internal\/plans\/\d{1,15}$/.test(path)) {
+      return `${method} /internal/plans/:userId`;
+    }
+    if (method === "GET" && /^\/api\/runs\/[^/]+$/.test(path)) return "GET /api/runs/:id";
+    if (method === "DELETE" && TOKEN_ID.test(path)) return "DELETE /api/tokens/:id";
+    return "OTHER UNMATCHED";
+  }
+
   async function fetch(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    const routeLabel = metricRoute(req.method, url.pathname);
     try {
-      return await route(req);
+      const res = await route(req);
+      metrics.recordHttp(routeLabel, res.status);
+      return res;
     } catch (error) {
       if (error instanceof HttpError) {
-        const headers: HeadersInit = error.status === 401 && (new URL(req.url).pathname.startsWith("/internal/") || req.headers.has("authorization"))
+        const headers: HeadersInit = error.status === 401 && (url.pathname.startsWith("/internal/") || req.headers.has("authorization"))
           ? { "www-authenticate": "Bearer" }
           : {};
+        metrics.recordHttp(routeLabel, error.status);
         return respond(error.status, { error: error.message }, headers);
       }
       log(`unhandled error: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+      metrics.recordHttp(routeLabel, 500);
       return respond(500, { error: "Internal server error" });
     }
   }
@@ -1289,6 +1750,8 @@ export function listen(app: App, port: number) {
   return Bun.serve({
     hostname: "127.0.0.1",
     port,
+    // nginx upstream keepalive_timeout(50s) 보다 길게 유지해 유휴 소켓 재사용 시 간헐적 502를 방지한다.
+    idleTimeout: 65,
     maxRequestBodySize: MAX_BODY_BYTES,
     fetch: (req) => app.fetch(req),
   });

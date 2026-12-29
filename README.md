@@ -33,6 +33,7 @@ The control server never runs customer code.
 | `site/`, `dist/` | Page templates and texts in 9 languages, and the generated static site |
 | `runner/`, `dispatch/` | Sandboxed runner of the earlier mode, in which OpenCI picked and ran tests itself. That mode has ended for customers |
 | `proxy/` | Optional egress proxy that allows package registries only. The hosted beta does not use it |
+| `vps/` | Agent, guest and image scripts for running jobs in disposable VMs on your own KVM hosts |
 | `specs/` | Models of concurrency rules |
 | `deploy/` | Example systemd unit and nginx configuration |
 
@@ -40,7 +41,12 @@ Many code comments are in Korean.
 
 ## Self-hosting
 
-You can run the control server and the console yourself. **To run jobs you also need a service that rents out machines.** The server talks to one HTTP API, in `server/sponsor.ts`; connect a service that offers this API, or replace that file with your own. Without it, the server starts and people can sign in, but no job gets a machine.
+You can run the control server and the console yourself. **To run jobs you also need machines.** There are two ways:
+
+- **Your own KVM hosts.** `vps/` has an agent that starts one disposable VM per job. See [`vps/README.md`](vps/README.md). The server uses these hosts only for accounts whose plan is `paid`, and it still needs the settings of step 3 to take jobs.
+- **A service that rents out machines.** The server talks to one HTTP API, in `server/sponsor.ts`. Connect a service that offers this API, or replace that file with your own.
+
+Without machines, the server starts and people can sign in, but no job gets a machine.
 
 ### 1. Start the control server
 
@@ -99,7 +105,7 @@ Personal accounts need a third app with Repository Administration (write), Actio
 OPENCI_BUY=1
 OPENCI_SPONSOR_BASE=https://machines.example.com   # origin of the machine service
 OPENCI_BUYER_KEY_FILE=/etc/openci/buyer-key
-OPENCI_DAILY_UUSD=5000000     # daily spending limit in millionths of a US dollar; 5000000 is also the maximum
+OPENCI_DAILY_UUSD=5000000     # daily spending limit in millionths of a US dollar
 OPENCI_DISPATCH_REPO=openci-runs-example
 OPENCI_DISPATCH_APP_ID=
 OPENCI_DISPATCH_INSTALLATION_ID=

@@ -17,9 +17,10 @@ const db = openDb(config.dbPath);
 const github = new GitHub({ ...config.github, origin: config.origin });
 const runners = config.runners ? new RunnersApp(config.runners) : null;
 const personalRunners = config.personalRunners ? new PersonalRunnersApp(config.personalRunners) : null;
-const app = createApp({ config, db, github, runners, personalRunners, capacity: capacityFeed(db, Date.now) });
+const runnerApps = runners || personalRunners ? new RunnerApps(runners, personalRunners) : null;
+const app = createApp({ config, db, github, runners, personalRunners, runnerApps, capacity: capacityFeed(db, Date.now) });
 const pump = createPump(config, db, github, process.env);
-const jitPump = createJitPump(config, db, runners || personalRunners ? new RunnerApps(runners, personalRunners) : null, process.env, (message) => console.error(`OpenCI: ${message}`));
+const jitPump = createJitPump(config, db, runnerApps, process.env, (message) => console.error(`OpenCI: ${message}`));
 const server = listen(app, config.port);
 let delivery: Promise<void> | undefined;
 // Ticks overlap while a machine starts, so running jobs are still synced and stopped; JitPump keeps each stage to one tick.

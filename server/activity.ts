@@ -14,8 +14,9 @@ const STARTED = `o.started_at IS NOT NULL AND o.started_at <= $now AND (
     AND o.last_seen >= $now - 30000 AND $now - o.started_at <= COALESCE(o.timeout_sec, 300) * 1000)
   OR (o.finished_at IS NOT NULL AND o.seconds IS NOT NULL AND o.seconds >= 0))`;
 
-// 공개 가능 조건: 최근 검증된 공개, 활성 저장소(숫자 ID·이름 일치), 중립 러너 이름, 40자리 소문자 hex sha.
+// 공개 가능 조건: 최근 검증된 공개, 비공개 실행 아님(runs.is_private), 활성 저장소(숫자 ID·이름 일치), 중립 러너 이름, 40자리 소문자 hex sha.
 const PUBLIC = `o.public_until > $now
+  AND r.is_private = 0
   AND (o.runner GLOB 'Open-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
     OR o.runner GLOB 'Locked-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]')
   AND r.sha NOT GLOB '*[^0-9a-f]*' AND length(r.sha) = 40
@@ -449,6 +450,41 @@ export function skippedSecretsNote(status: string, log: string | null, inScope: 
 
 function elapsedSeconds(row: { started_at: number; finished_at: number | null; seconds: number | null; last_seen: number | null }): number {
   return row.finished_at === null ? Math.floor(((row.last_seen ?? row.started_at) - row.started_at) / 1000) : (row.seconds ?? 0);
+}
+
+export function hasActiveSponsorRun(db: Database, now: number): boolean {
+  return db
+    .query<{ ok: number }, { now: number }>(
+      `SELECT 1 AS ok
+       FROM sponsor_orders o
+       JOIN runs r ON r.id = o.run_id
+       WHERE o.state = 'running' AND o.finished_at IS NULL AND r.status = 'running'
+         AND o.started_at IS NOT NULL
+         AND o.started_at >= $now - COALESCE(o.timeout_sec, 300) * 1000 AND o.started_at <= $now
+         AND o.last_seen BETWEEN o.started_at AND $now
+         AND o.last_seen >= $now - 30000
+       LIMIT 1`,
+    )
+    .get({ now }) !== null;
+}
+
+export type DerivedRunMeta = {
+  noTests: 0 | 1;
+  coverageJson: string | null;
+  errorReason: string | null;
+  diskShortage: 0 | 1;
+};
+
+/** Precomputes summary metadata from status + log once on write so list() does not read or split 64KB logs. */
+export function deriveRunMeta(status: string, log: string | null): DerivedRunMeta {
+  const coverage = runCoverage(status, log);
+  const reason = status === "error" ? errorReason("error", log) : null;
+  return {
+    noTests: isNoTests(status, log) ? 1 : 0,
+    coverageJson: coverage ? JSON.stringify(coverage) : null,
+    errorReason: reason,
+    diskShortage: isDiskShortage(status, log) ? 1 : 0,
+  };
 }
 
 export function activity(db: Database, now: number): Activity {

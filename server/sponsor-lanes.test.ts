@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { activity, decorateRuns } from "./activity";
-import { loadConfig, MAX_DISPATCH_LANES, parseUserConcurrency } from "./config";
+import { loadConfig, MAX_DISPATCH_LANES, MAX_USER_CONCURRENCY, parseUserConcurrency } from "./config";
 import { openDb } from "./db";
 import { DispatchGitHub, type DispatchInfo } from "./dispatch-github";
 import { dailySpend, SponsorLedger } from "./sponsor-ledger";
@@ -139,8 +139,33 @@ test("lane and per-user settings come from env, default to 3 lanes and one job p
   expect(config({ OPENCI_USER_CONCURRENCY: "4:3" }).userConcurrency).toEqual(new Map([[4, 3]]));
   expect(config({ OPENCI_USER_CONCURRENCY: " 4:3 , 7:2," }).userConcurrency).toEqual(new Map([[4, 3], [7, 2]]));
   expect(parseUserConcurrency("")).toEqual(new Map());
-  for (const bad of ["4", "4:", ":3", "4:0", "0:3", "-4:3", "4:-1", `4:${MAX_DISPATCH_LANES + 1}`, "4:3:1", "a:3", "4:x", "4:3,4:2", "04:3", "4:03", "4.5:2", "99999999999999999999:2"]) {
+  for (const bad of ["4", "4:", ":3", "4:0", "0:3", "-4:3", "4:-1", `4:${MAX_USER_CONCURRENCY + 1}`, "4:3:1", "a:3", "4:x", "4:3,4:2", "04:3", "4:03", "4.5:2", "99999999999999999999:2"]) {
     expect(() => config({ OPENCI_USER_CONCURRENCY: bad })).toThrow("OPENCI_USER_CONCURRENCY entry is invalid");
+  }
+  // 2-Pool / JIT scale-up env validation
+  expect([...config().restrictedProviders ?? []]).toEqual(["provider-a"]);
+  expect([...config({ OPENCI_RESTRICTED_PROVIDERS: "" }).restrictedProviders ?? []]).toEqual(["provider-a"]);
+  expect([...config({ OPENCI_RESTRICTED_PROVIDERS: " Provider-A , Other-Cloud " }).restrictedProviders ?? []]).toEqual(["provider-a", "other-cloud"]);
+  for (const bad of ["bad slug", "foo/bar", "a@b"]) {
+    expect(() => config({ OPENCI_RESTRICTED_PROVIDERS: bad })).toThrow("OPENCI_RESTRICTED_PROVIDERS");
+  }
+  expect(config().jitRunningPollMs).toBe(15_000);
+  expect(config({ OPENCI_JIT_RUNNING_POLL_MS: "0" }).jitRunningPollMs).toBe(0);
+  expect(config({ OPENCI_JIT_RUNNING_POLL_MS: "20000" }).jitRunningPollMs).toBe(20_000);
+  expect(() => config({ OPENCI_JIT_RUNNING_POLL_MS: "20001" })).toThrow("OPENCI_JIT_RUNNING_POLL_MS");
+  expect(config().jitAccountConcurrency).toBe(2);
+  expect(config({ OPENCI_JIT_ACCOUNT_CONCURRENCY: "4" }).jitAccountConcurrency).toBe(4);
+  expect(() => config({ OPENCI_JIT_ACCOUNT_CONCURRENCY: "0" })).toThrow("OPENCI_JIT_ACCOUNT_CONCURRENCY");
+  expect(config().jitMaxConcurrentStarts).toBe(8);
+  expect(config({ OPENCI_JIT_MAX_CONCURRENT_STARTS: "16" }).jitMaxConcurrentStarts).toBe(16);
+  expect(() => config({ OPENCI_JIT_MAX_CONCURRENT_STARTS: "0" })).toThrow("OPENCI_JIT_MAX_CONCURRENT_STARTS");
+  expect(config().sponsorStartsPer10Min).toBe(Infinity);
+  expect(config({ OPENCI_SPONSOR_STARTS_PER_10M: "" }).sponsorStartsPer10Min).toBe(Infinity);
+  expect(config({ OPENCI_SPONSOR_STARTS_PER_10M: "0" }).sponsorStartsPer10Min).toBe(Infinity);
+  expect(config({ OPENCI_SPONSOR_STARTS_PER_10M: "30" }).sponsorStartsPer10Min).toBe(30);
+  expect(config({ OPENCI_SPONSOR_STARTS_PER_10M: "10000" }).sponsorStartsPer10Min).toBe(10_000);
+  for (const bad of ["-1", "10001", "abc", "1.5"]) {
+    expect(() => config({ OPENCI_SPONSOR_STARTS_PER_10M: bad })).toThrow("OPENCI_SPONSOR_STARTS_PER_10M");
   }
 });
 

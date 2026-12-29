@@ -26,22 +26,68 @@ export function creditPolicy(env: Record<string, string | undefined>): CreditPol
   return policy;
 }
 
-const earnedSql = (user: string) => `COALESCE((SELECT SUM(c.seconds) FROM credit_contributions c WHERE c.user_id = ${user}), 0)`;
+const rawEarnedSql = (user: string) => `COALESCE((SELECT SUM(c.seconds) FROM credit_contributions c WHERE c.user_id = ${user}), 0)`;
 // A run that ends in error is normally not charged, except when the runner signed off a test verdict
 // (sponsor_orders.tests_ran). A shortage of memory or disk is our limit and free, up to the account's free time a day; beyond it
 // sponsor_orders.disk_billed is 1. Rows from before that rule keep their stored value.
-const CHARGED = "o.seconds > 0 AND (u.status <> 'error' OR o.tests_ran = 1 OR o.disk_billed = 1)";
+const CHARGED = "o.backend = 'sponsor' AND o.seconds > 0 AND (u.status <> 'error' OR o.tests_ran = 1 OR o.disk_billed = 1)";
 export const chargedSql = (run: string) =>
   `COALESCE((SELECT o.seconds FROM sponsor_orders o JOIN runs u ON u.id = o.run_id WHERE o.run_id = ${run} AND ${CHARGED}), 0)`;
 // What accounts deleted earlier by this GitHub account owe. Orders open at the deletion count with their final seconds.
 const keptDebtSql = (github: string) =>
   `(COALESCE((SELECT d.debt FROM deleted_usage d WHERE d.github_id = ${github}), 0)
     + COALESCE((SELECT SUM(${chargedSql("l.run_id")}) FROM deleted_runs l WHERE l.github_id = ${github} AND l.owed = 1), 0))`;
-const spentSql = (user: string) =>
+const rawDirectSpentSql = (user: string) =>
   `(COALESCE((SELECT SUM(o.seconds) FROM sponsor_orders o JOIN runs u ON u.id = o.run_id WHERE u.user_id = ${user} AND o.payer IS NULL AND ${CHARGED}), 0)
-    + COALESCE((SELECT SUM(o.seconds) FROM sponsor_orders o JOIN runs u ON u.id = o.run_id WHERE o.payer = ${user} AND ${CHARGED}), 0)
+    + COALESCE((SELECT SUM(o.seconds) FROM sponsor_orders o JOIN runs u ON u.id = o.run_id WHERE o.payer = ${user} AND ${CHARGED}), 0))`;
+const rawSpentSql = (user: string) =>
+  `(${rawDirectSpentSql(user)} + COALESCE((SELECT ${keptDebtSql("a.github_id")} FROM users a WHERE a.id = ${user}), 0))`;
+
+const earnedSql = (user: string) =>
+  `(CASE WHEN (SELECT ab.dirty FROM account_balances ab WHERE ab.user_id = ${user}) = 0
+    THEN (SELECT ab.earned FROM account_balances ab WHERE ab.user_id = ${user})
+    ELSE ${rawEarnedSql(user)} END)`;
+const spentSql = (user: string) =>
+  `((CASE WHEN (SELECT ab.dirty FROM account_balances ab WHERE ab.user_id = ${user}) = 0
+      THEN (SELECT ab.spent FROM account_balances ab WHERE ab.user_id = ${user})
+      ELSE ${rawDirectSpentSql(user)} END)
     + COALESCE((SELECT ${keptDebtSql("a.github_id")} FROM users a WHERE a.id = ${user}), 0))`;
 export const balanceSql = (user: string) => `(${earnedSql(user)} - ${spentSql(user)})`;
+
+/** Recomputes materialized balances only for dirty accounts (or a single user when specified). */
+export function syncDirtyBalances(db: Database, userId?: number): number {
+  if (userId !== undefined) {
+    const row = db.query<{ dirty: number }, [number]>("SELECT dirty FROM account_balances WHERE user_id = ?").get(userId);
+    if (row && row.dirty === 0) return 0;
+    const result = db.query(
+      `INSERT INTO account_balances(user_id, earned, spent, dirty)
+       SELECT usr.id, ${rawEarnedSql("usr.id")}, ${rawDirectSpentSql("usr.id")}, 0 FROM users usr WHERE usr.id = ?1
+       ON CONFLICT(user_id) DO UPDATE SET earned = excluded.earned, spent = excluded.spent, dirty = 0`,
+    ).run(userId);
+    return result.changes > 0 ? 1 : 0;
+  }
+  const dirty = db.query<{ user_id: number }, []>("SELECT user_id FROM account_balances WHERE dirty = 1").all();
+  if (dirty.length === 0) return 0;
+  const update = db.prepare(
+    `UPDATE account_balances SET earned = ${rawEarnedSql("?1")}, spent = ${rawDirectSpentSql("?1")}, dirty = 0 WHERE user_id = ?1`,
+  );
+  db.transaction(() => {
+    for (const { user_id } of dirty) update.run(user_id);
+  }).immediate();
+  return dirty.length;
+}
+
+/** Full consistency rebuild of account_balances from source ledger tables. */
+export function rebuildAccountBalances(db: Database): number {
+  return db.transaction(() => {
+    db.run("DELETE FROM account_balances");
+    const result = db.query(
+      `INSERT INTO account_balances(user_id, earned, spent, dirty)
+       SELECT usr.id, ${rawEarnedSql("usr.id")}, ${rawDirectSpentSql("usr.id")}, 0 FROM users usr`,
+    ).run();
+    return result.changes;
+  }).immediate();
+}
 
 export function standing(balance: number, policy: CreditPolicy): Standing {
   if (balance <= policy.refuse) return "refused";
@@ -49,9 +95,9 @@ export function standing(balance: number, policy: CreditPolicy): Standing {
 }
 
 export function account(db: Database, userId: number, policy: CreditPolicy) {
-  const row = db.query<{ earned: number; spent: number }, []>(
-    `SELECT ${earnedSql(String(userId))} AS earned, ${spentSql(String(userId))} AS spent`,
-  ).get()!;
+  const row = db.query<{ earned: number; spent: number }, [number]>(
+    `SELECT ${earnedSql("?1")} AS earned, ${spentSql("?1")} AS spent`,
+  ).get(userId)!;
   const balance = row.earned - row.spent;
   return { balance, earned: row.earned, spent: row.spent, standing: standing(balance, policy), ...policy };
 }
@@ -59,7 +105,13 @@ export function account(db: Database, userId: number, policy: CreditPolicy) {
 // Public ranking: no user ids, names or emails, only figures ordered by balance.
 export function leaderboard(db: Database, policy: CreditPolicy, limit = 20) {
   const rows = db.query<{ earned: number; spent: number }, []>(
-    `SELECT ${earnedSql("users.id")} AS earned, ${spentSql("users.id")} AS spent FROM users`,
+    `SELECT (CASE WHEN ab.dirty = 0 THEN ab.earned ELSE ${rawEarnedSql("usr.id")} END) AS earned,
+            (CASE WHEN ab.dirty = 0 THEN ab.spent ELSE ${rawDirectSpentSql("usr.id")} END)
+              + COALESCE(${keptDebtSql("usr.github_id")}, 0) AS spent
+     FROM users usr LEFT JOIN account_balances ab ON ab.user_id = usr.id
+     WHERE ab.dirty IS NULL OR ab.dirty = 1 OR ab.earned > 0 OR ab.spent > 0
+        OR EXISTS (SELECT 1 FROM deleted_usage d WHERE d.github_id = usr.github_id AND d.debt > 0)
+        OR EXISTS (SELECT 1 FROM deleted_runs l WHERE l.github_id = usr.github_id AND l.owed = 1)`,
   ).all().filter((r) => r.earned > 0 || r.spent > 0)
     .map((r) => ({ earned: r.earned, spent: r.spent, balance: r.earned - r.spent }))
     .sort((a, b) => b.balance - a.balance || b.earned - a.earned);
