@@ -1,5 +1,7 @@
 # OpenCI
 
+![Free CI runners. Change one line. runs-on: openci-2vcpu](.github/openci-card.png)
+
 OpenCI runs GitHub Actions jobs on one-time runners. You change one line in a workflow, and the job runs exactly as it is written:
 
 ```diff
@@ -7,15 +9,27 @@ OpenCI runs GitHub Actions jobs on one-time runners. You change one line in a wo
 + runs-on: openci-2vcpu
 ```
 
-The result is the normal GitHub Actions check. A free, limited beta runs at [openci.network](https://openci.network).
+The result is the normal GitHub Actions check. A limited beta runs at [openci.network](https://openci.network). Free during the beta. No card. Questions and problems are welcome in [Discussions](https://github.com/openci-network/openci/discussions).
 
 ## Use the hosted beta
 
 1. Sign in at [openci.network/app](https://openci.network/app/) with GitHub.
 2. Install the OpenCI Runners GitHub App on your organization and choose "Only select repositories". For repositories of a personal account, install the separate app that the console offers; you must be an admin of the repository.
-3. Change `runs-on` to `openci-2vcpu` (about 4 GB of memory) or `openci-4vcpu` (about 8 GB) and push.
+3. Change `runs-on` to one of these labels and push:
 
-Only x64 Linux jobs are supported. A job can run for up to 180 minutes. It waits in line while no machine is free, and each repository uses one machine at a time.
+| Label | At least |
+| --- | --- |
+| `openci-2vcpu` | 2 vCPU, 4 GB of memory |
+| `openci-4vcpu` | 4 vCPU, 8 GB |
+| `openci-8vcpu` | 8 vCPU, 16 GB (few machines) |
+| `openci-16vcpu` | 16 vCPU, 32 GB (few machines) |
+
+What to expect from the beta:
+
+- **x64 Linux only**, up to 180 minutes per job.
+- **Expect one job at a time per repository.** An account runs at most two at once. The others wait in line.
+- **There is a daily budget for machines.** When it is used up, new jobs wait until the next day (UTC). Start times are not guaranteed.
+- **Machines differ.** Most are virtual machines and some are containers. In a container, `sudo`, Docker or access to some hosts may be missing. Machines also have fewer tools preinstalled than `ubuntu-latest`, so install what you need with `setup-*` actions.
 
 **Private repositories and secrets.** Jobs run on machines that third parties may operate. The operator of a machine can see the job's source code, secrets and `GITHUB_TOKEN`. A new installation takes jobs from a private repository only after a current admin of it allows this in the console. Keep release and deploy jobs on machines you trust.
 
