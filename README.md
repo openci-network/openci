@@ -31,7 +31,7 @@ What to expect from the beta:
 - **There is a daily budget for machines.** When it is used up, new jobs wait until the next day (UTC). Start times are not guaranteed.
 - **Machines differ.** Most are virtual machines and some are containers. In a container, `sudo`, Docker or access to some hosts may be missing. Machines also have fewer tools preinstalled than `ubuntu-latest`, so install what you need with `setup-*` actions.
 
-**Private repositories and secrets.** Jobs run on machines that third parties may operate. The operator of a machine can see the job's source code, secrets and `GITHUB_TOKEN`. A new installation takes jobs from a private repository only after a current admin of it allows this in the console. Keep release and deploy jobs on machines you trust.
+**Private repositories and secrets.** Jobs run on machines that third parties may operate. The operator of a machine can see the job's source code, secrets and `GITHUB_TOKEN`. This applies to public and private repositories alike. Connect only repositories for which you accept it, and keep release and deploy jobs on machines you trust.
 
 ## How it works
 
