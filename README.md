@@ -1,7 +1,5 @@
 # OpenCI
 
-![Free CI runners. Change one line. runs-on: openci-2vcpu](.github/openci-card.png)
-
 OpenCI runs GitHub Actions jobs on one-time runners. You change one line in a workflow, and the job runs exactly as it is written:
 
 ```diff
@@ -9,7 +7,7 @@ OpenCI runs GitHub Actions jobs on one-time runners. You change one line in a wo
 + runs-on: openci-2vcpu
 ```
 
-The result is the normal GitHub Actions check. A limited beta runs at [openci.network](https://openci.network). Free during the beta. No card. Questions and problems are welcome in [Discussions](https://github.com/openci-network/openci/discussions).
+The result is the normal GitHub Actions check. A free, limited beta runs at [openci.network](https://openci.network).
 
 ## Use the hosted beta
 
